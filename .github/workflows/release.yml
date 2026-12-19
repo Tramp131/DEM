@@ -72,6 +72,15 @@ jobs:
           node-version: 22
       - run: npm install --no-audit --no-fund
 
+      # Бинарник Electron скачивается postinstall-скриптом. Запускаем явно,
+      # чтобы ошибка загрузки была видна, а не обнаруживалась при копировании.
+      - name: Скачать Electron
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          node node_modules/electron/install.js
+          if (-not (Test-Path 'node_modules/electron/dist/electron.exe')) { throw 'Electron не скачан' }
+
       - name: Собрать переносимую папку DEM
         shell: pwsh
         run: |
