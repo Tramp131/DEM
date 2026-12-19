@@ -58,6 +58,7 @@
       ],
       "maintainer": "DEM <dem@localhost>",
       "synopsis": "DEM"
-    }
+    },
+    "afterPack": "scripts/adhoc-sign.js"
   }
 }
