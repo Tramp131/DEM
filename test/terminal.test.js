@@ -140,7 +140,8 @@ test('bash/zsh: UTF-8 output, stderr, cwd and exit codes', posix, async () => {
   assert.equal(data.directory, fs.realpathSync(path.dirname(cwd)))
   assert.equal(data.code, 0)
   assert.equal((await call('exit 9')).code, 9)
-  assert.equal((await call('ls missingfile_498034 2>&1')).code, 1)
+  // У GNU ls код 2, у BSD ls 1, поэтому берём test -e.
+  assert.equal((await call('test -e missingfile_498034')).code, 1)
   assert.match((await call('echo ошибка >&2; false')).output, /ошибка/)
 })
 test('bash/zsh: cancel real process and timeout', posix, async () => {
