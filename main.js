@@ -78,6 +78,49 @@ handle('load', () => ({
   presets,
 }))
 handle('persist', (data) => save(stateFile, data))
+
+// Автообновление из ветки publish. Токен чтения хранится в safeStorage.
+const { createUpdater } = require('./updater')
+let updater,
+  updateState = { state: 'none' },
+  updateTimer
+function updateTokenFile() {
+  return path.join(app.getPath('userData'), 'update.json')
+}
+function readUpdateToken() {
+  if (process.env.DEM_UPDATE_TOKEN) return process.env.DEM_UPDATE_TOKEN
+  try {
+    const { cipher } = load(updateTokenFile(), {})
+    return cipher && safeStorage.isEncryptionAvailable()
+      ? safeStorage.decryptString(Buffer.from(cipher, 'base64'))
+      : ''
+  } catch {
+    return ''
+  }
+}
+async function checkUpdates() {
+  if (!updater) return updateState
+  const r = await updater.check()
+  if (r.state !== 'busy') updateState = r
+  if (win && !win.isDestroyed()) win.webContents.send('updater', updateState)
+  return updateState
+}
+handle('updateState', () => updateState)
+handle('updateCheck', checkUpdates)
+handle('updateToken', async (token) => {
+  if (typeof token !== 'string' || token.length > 500)
+    throw Error('Некорректный токен')
+  if (!safeStorage.isEncryptionAvailable())
+    throw Error('Безопасное хранилище недоступно. Задайте DEM_UPDATE_TOKEN')
+  save(updateTokenFile(), {
+    cipher: safeStorage.encryptString(token.trim()).toString('base64'),
+  })
+  return checkUpdates()
+})
+handle('updateRestart', () => {
+  app.relaunch()
+  app.exit(0)
+})
 handle('probe', accounts.probe)
 handle('store', accounts.store)
 handle('remove', accounts.remove)
@@ -533,6 +576,20 @@ else {
         app.quit()
       })
       win.loadURL(page)
+      win.webContents.once('did-finish-load', () => {
+        updater = createUpdater({
+          dir: path.join(dir, 'updates'),
+          version: require('./package.json').version,
+          electron: process.versions.electron,
+          getToken: readUpdateToken,
+        })
+        updater.markGood()
+        if (app.isPackaged || process.env.DEM_UPDATE_DEV) {
+          setTimeout(checkUpdates, 15000)
+          updateTimer = setInterval(checkUpdates, 4 * 3600 * 1000)
+          updateTimer.unref()
+        }
+      })
     })
     .catch((e) => {
       dialog.showErrorBox('DEM', e.message)
