@@ -1,5 +1,11 @@
 {
-  "version": "0.0.0",
-  "notes": "Заглушка. CI обновляет этот файл при каждом слиянии в master.",
-  "assets": {}
+  "version": "0.4.1",
+  "electron": "45.8.2",
+  "notes": "- Merge pull request #3 from Tramp131/dev\n- ci: явно скачивать Electron перед сборкой Windows\n- Merge pull request #2 from Tramp131/dev\n- test: код выхода отсутствующего файла не зависит от ls\n- CI/CD на Windows, Ubuntu, macOS и автообновление из ветки publish\n- DEM 0.4.1: исходники и терминал bash/zsh для macOS и Linux\n- Initial commit\n",
+  "bundle": {
+    "file": "app-0.4.1.json.gz",
+    "size": 166565,
+    "sha256": "5d47db8fa1be5b20c17a911ead648877eac149a5f2ae64fa3ec048b4f30c1a28"
+  },
+  "releaseUrl": "https://github.com/Tramp131/DEM/releases/tag/v0.4.1"
 }
