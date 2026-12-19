@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>DEM</title>
+    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="roles.css" />
+    <link rel="stylesheet" href="connections.css" />
+    <script defer src="vendor/icons.js"></script>
+    <script defer src="vendor/marked.js"></script>
+    <script defer src="vendor/purify.js"></script>
+    <script defer src="roles.js"></script>
+    <script defer src="connections.js"></script>
+    <script defer src="ui.js"></script>
+  </head>
+  <body>
+    <aside id="side">
+      <div class="brand" title="DEM 0.4.1">
+        <img src="mark.svg" alt="" /> DEM
+        <button
+          data-icon="panel-left"
+          id="collapse"
+          title="Скрыть меню"
+        ></button>
+      </div>
+      <p class="brand-slogan">Всегда носи одну шляпу - да прибудет с вами хвост</p>
+      <button class="primary" data-icon="square-pen" id="new">
+        Новый чат <kbd>Ctrl N</kbd>
+      </button>
+      <button
+        data-icon="bot"
+        id="agents"
+        aria-haspopup="listbox"
+        aria-controls="role-options"
+        aria-expanded="false"
+      >
+        <span class="agent-nav-label">
+          Агенты
+          <small id="sidebar-role"></small>
+        </span>
+        <span
+          class="agent-nav-chevron"
+          data-icon="chevron-down"
+          aria-hidden="true"
+        ></span>
+      </button>
+      <button data-icon="book-open" id="memory">Память</button>
+      <button data-icon="server" id="connections">Подключения</button>
+      <div class="rule"></div>
+      <div class="label">
+        История
+        <button id="find" data-icon="search" title="Поиск чатов"></button>
+      </div>
+      <input id="query" placeholder="Поиск чатов" hidden />
+      <nav id="history"></nav>
+      <button id="bottom">
+        <i class="light"></i><span id="host"></span
+        ><span data-icon="settings-2"></span>
+      </button>
+    </aside>
+    <main>
+      <header>
+        <button
+          data-icon="panel-left"
+          id="expand"
+          title="Показать меню"
+          hidden
+        ></button>
+        <button id="model">
+          <i class="light"></i><span>Выбрать модель</span
+          ><b data-icon="chevron-down"></b>
+        </button>
+        <div class="grow"></div>
+        <button
+          data-icon="download"
+          id="export"
+          title="Сохранить чат как Markdown"
+        ></button>
+        <button
+          data-icon="terminal"
+          id="terminalToggle"
+          title="Терминал (Ctrl + `)"
+        >
+          Терминал
+        </button>
+        <button data-icon="panel-right" id="workspace">Проект</button>
+      </header>
+      <section id="scroll">
+        <div id="welcome" class="width">
+          <img src="mark.svg" alt="" />
+          <h1>Чем займёмся?</h1>
+          <p id="subtitle"></p>
+          <div id="cards"></div>
+        </div>
+        <div id="messages" class="width"></div>
+      </section>
+      <div id="foot">
+        <div id="composer" class="width">
+          <div id="files"></div>
+          <textarea
+            id="prompt"
+            rows="2"
+            placeholder="Напишите сообщение или /run и задачу для ПК…"
+            autofocus
+          ></textarea>
+          <div class="bar">
+            <button
+              id="attach"
+              data-icon="paperclip"
+              title="Прикрепить текстовые файлы"
+            ></button>
+            <button
+              id="agent"
+              data-icon="bot"
+              aria-haspopup="listbox"
+              aria-controls="role-options"
+              aria-expanded="false"
+            >
+              <span id="composer-role">DEM</span>
+              <span
+                class="agent-nav-chevron"
+                data-icon="chevron-down"
+                aria-hidden="true"
+              ></span>
+            </button>
+            <button
+              id="mode"
+              data-icon="folder-tree"
+              title="Доступ модели к проекту"
+            >
+              Проект
+            </button>
+            <div class="grow"></div>
+            <button
+              class="primary"
+              id="send"
+              data-icon="arrow-up"
+              title="Отправить"
+            ></button>
+          </div>
+        </div>
+        <div id="hint"></div>
+      </div>
+      <section id="terminal" hidden>
+        <div class="row termBar">
+          <span data-icon="terminal"></span><strong>Терминал</strong>
+          <button id="termDir" title="Выбрать рабочую папку проекта"></button>
+          <div class="grow"></div>
+          <button
+            id="termStop"
+            title="Остановить команду"
+            data-icon="square"
+            disabled
+          ></button>
+          <button
+            id="termCopy"
+            title="Скопировать вывод"
+            data-icon="copy"
+          ></button>
+          <button
+            id="termClear"
+            title="Очистить экран и историю"
+            data-icon="trash-2"
+          ></button>
+          <button
+            id="termMax"
+            title="Развернуть или свернуть"
+            data-icon="panels-top-left"
+          ></button>
+          <button id="termClose" title="Скрыть терминал" data-icon="x"></button>
+        </div>
+        <div id="termLog" tabindex="0"></div>
+        <div class="row termInput">
+          <b>PS &gt;</b>
+          <textarea
+            id="commandLine"
+            spellcheck="false"
+            rows="1"
+            maxlength="4096"
+            placeholder="Команда · Enter — локально"
+          ></textarea>
+          <button
+            id="runAndAnalyze"
+            data-icon="bot"
+            title="Проверить команду и отправить результат в текущий чат"
+          >Запуск с анализом</button>
+          <button
+            class="primary"
+            id="runCommand"
+            title="Запустить локально без отправки модели (Enter)"
+            data-icon="arrow-right"
+          ></button>
+        </div>
+      </section>
+    </main>
+    <aside id="project" hidden>
+      <header>
+        Проект
+        <div class="grow"></div>
+        <button id="refresh" data-icon="refresh-cw" title="Обновить"></button
+        ><button id="closePanel" data-icon="x" title="Закрыть"></button>
+      </header>
+      <button id="choose" data-icon="folder-open">Открыть папку</button>
+      <div id="crumb"></div>
+      <nav id="tree"></nav>
+      <div class="note">
+        Щёлкните по файлу для просмотра. Для доступа модели включите «Проект» у
+        поля ввода.
+      </div>
+    </aside>
+    <div id="role-popover" popover="manual">
+      <div class="role-popover-title">
+        <strong>DEM</strong>
+        <span id="role-label">Роль в этом чате</span>
+      </div>
+      <div id="role-options" role="listbox" aria-labelledby="role-label"></div>
+    </div>
+    <dialog id="dialog"><div id="modal"></div></dialog>
+    <div id="toast" hidden></div>
+  </body>
+</html>

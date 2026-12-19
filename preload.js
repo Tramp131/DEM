@@ -1,0 +1,34 @@
+const { contextBridge, ipcRenderer } = require('electron')
+const bridge = {
+  onUpdate: (fn) => ipcRenderer.on('update', (_, data) => fn(data)),
+}
+for (const op of [
+  'command',
+  'interrupt',
+  'terminalInfo',
+  'load',
+  'persist',
+  'probe',
+  'login',
+  'cancelLogin',
+  'catalog',
+  'browser',
+  'store',
+  'remove',
+  'copy',
+  'pick',
+  'export',
+  'folder',
+  'list',
+  'view',
+  'approve',
+  'stop',
+  'chat',
+]) {
+  bridge[op] = async (arg) => {
+    const r = await ipcRenderer.invoke(op, arg)
+    if (r.error) throw Error(r.error)
+    return r.value
+  }
+}
+contextBridge.exposeInMainWorld('dem', bridge)

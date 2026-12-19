@@ -1,0 +1,160 @@
+dialog:has(#connectionsView) {
+  width: min(630px, 94vw);
+}
+#connectionsView .section-title {
+  font-size: 12px;
+  letter-spacing: 0.25px;
+  color: var(--muted);
+  font-weight: 600;
+  margin: 18px 0 7px;
+}
+#connectionsView .saved {
+  max-height: 145px;
+  overflow: auto;
+  padding: 2px;
+}
+#connectionsView .saved .entry {
+  padding: 7px 12px;
+}
+#connectionsView .destinations {
+  gap: 10px;
+  margin-top: 12px;
+}
+.destinations button {
+  flex: 1;
+  background: #2c2d33;
+  justify-content: center;
+  color: var(--text);
+  padding: 11px;
+}
+.destinations button:hover {
+  background: #36373d;
+}
+#connectionsView .gateway {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  background: linear-gradient(120deg, #382720, #272328);
+  border: 1px solid #554035;
+  border-radius: 13px;
+  padding: 14px 15px;
+  margin-top: 14px;
+}
+.gateway strong {
+  font-weight: 600;
+}
+.gateway small {
+  margin-top: 4px;
+  color: #c1b6b1;
+}
+.gateway button {
+  font-size: 13px;
+}
+#connectionsView .provider {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-top: 1px solid #34353a;
+  padding: 4px 0;
+}
+#connectionsView .preset {
+  flex: 1;
+  padding: 5px 6px;
+  line-height: 1.28;
+  gap: 12px;
+  color: var(--text);
+  font-weight: 550;
+}
+#connectionsView .monogram {
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: 10px;
+  color: #83dfca;
+  background: #143934;
+  font-size: 17px;
+}
+[data-provider='claude'] .monogram {
+  color: #ff9979 !important;
+  background: #49312b !important;
+}
+[data-provider='gemini'] .monogram {
+  color: #b0bbff !important;
+  background: #363750 !important;
+}
+[data-provider='glm'] .monogram {
+  color: #8ed2ff !important;
+  background: #273a50 !important;
+}
+[data-provider='deepseek'] .monogram {
+  color: #91aeff !important;
+  background: #233256 !important;
+}
+#connectionsView .getKey,
+.subtle {
+  font-size: 12px;
+  color: #c9c9d2;
+}
+#connectionsView .signin {
+  color: #17191e;
+  background: #f4f4f5;
+  font-weight: 600;
+  font-size: 12px;
+}
+#connectionsView .signin:hover {
+  background: #dedee3;
+}
+#modal .fineprint {
+  font-size: 12px;
+  margin: 7px 0 11px;
+  color: var(--muted);
+}
+#modal .signinView {
+  text-align: center;
+  padding: 24px 12px;
+}
+.signinView svg {
+  width: 44px;
+  height: 44px;
+  margin: 0 auto 15px;
+  color: var(--accent);
+}
+.signinView p {
+  color: #d8d8dc;
+}
+#filterServer {
+  margin: 8px 0;
+}
+#modelResults {
+  max-height: 48vh;
+  overflow: auto;
+  padding: 3px;
+}
+#planUsage {
+  color: var(--accent);
+  font-size: 12px;
+  padding: 3px 8px;
+  display: inline-flex;
+}
+#hint {
+  white-space: normal;
+}
+#families {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 2px 0 8px;
+}
+#families button {
+  padding: 7px 8px;
+  font-size: 12px;
+  background: #28292f;
+}
+#families button:hover {
+  background: #393a3f;
+}
+#families .chosen {
+  color: var(--accent);
+  background: #49322d;
+}

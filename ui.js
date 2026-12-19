@@ -1,0 +1,1011 @@
+'use strict'
+const $ = (s) => document.querySelector(s),
+  $$ = (s) => [...document.querySelectorAll(s)]
+const esc = (v) =>
+  String(v ?? '').replace(
+    /[&<>"']/g,
+    (x) =>
+      ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[
+        x
+      ],
+  )
+const icon = (k) => icons[k] || ''
+const uid = () => crypto.randomUUID()
+const dialog = $('#dialog'),
+  modal = $('#modal'),
+  input = $('#prompt')
+let state = {
+    chats: [],
+    customRoles: [],
+    memory: '',
+    draftRoleId: demRoles.defaultId,
+  },
+  profiles = [],
+  pending = [],
+  busy = false,
+  project = '',
+  folder = '',
+  enabled = false,
+  stream,
+  verified = '',
+  toastTimer
+const server = () => profiles.find((x) => x.id === state.server)
+const current = () => state.chats.find((x) => x.id === state.current)
+const activeRole = () =>
+  demRoles.resolve(state, current()?.roleId ?? state.draftRoleId)
+const persist = () => dem.persist(state)
+const route = (p) =>
+  [
+    p.type,
+    p.url,
+    p.id,
+    ...(p.auth === 'router' ? [state.model.split('/')[0]] : []),
+  ].join('|')
+function notify(msg) {
+  if (dialog.open) {
+    feedback(msg, true)
+    return
+  }
+  clearTimeout(toastTimer)
+  $('#toast').textContent = msg
+  $('#toast').hidden = false
+  toastTimer = setTimeout(() => ($('#toast').hidden = true), 3600)
+}
+window.onunhandledrejection = (e) =>
+  notify(e.reason?.message || String(e.reason))
+function feedback(msg, error = false) {
+  if (!$('#feedback')) return
+  $('#feedback').textContent = msg
+  $('#feedback').classList.toggle('error', error)
+}
+function click(id, fn) {
+  $(id).onclick = fn
+}
+function popup(title, body, wide = false) {
+  closeRolePicker()
+  dialog.classList.toggle('wide', wide)
+  modal.innerHTML =
+    '<div class="row"><h2 class="grow">' +
+    esc(title) +
+    '</h2><button id="close">' +
+    icon('x') +
+    '</button></div>' +
+    body +
+    '<div id="feedback"></div>'
+  click('#close', () => dialog.close())
+  if (!dialog.open) dialog.showModal()
+}
+function entry(symbol, title, detail = '', active = false) {
+  return (
+    '<button class="entry ' +
+    (active ? 'selected' : '') +
+    '">' +
+    icon(symbol) +
+    '<span class="grow">' +
+    esc(title) +
+    '<small>' +
+    esc(detail) +
+    '</small></span>' +
+    icon(active ? 'check' : 'chevron-right') +
+    '</button>'
+  )
+}
+function end(label, extra = '') {
+  return (
+    '<div class="row end">' +
+    extra +
+    '<button class="primary" id="ok">' +
+    label +
+    '</button></div>'
+  )
+}
+function field(id, label, value = '', placeholder = '', type = 'text') {
+  return (
+    '<label for="' +
+    id +
+    '">' +
+    label +
+    '</label><input id="' +
+    id +
+    '" type="' +
+    type +
+    '" value="' +
+    esc(value) +
+    '" placeholder="' +
+    esc(placeholder) +
+    '" autocomplete="off">'
+  )
+}
+function locked() {
+  if (busy || running || submitting)
+    notify('Сначала остановите текущую операцию')
+  return busy || running || submitting
+}
+const rolePopover = $('#role-popover'),
+  roleOptions = $('#role-options'),
+  roleTriggers = [$('#agents'), $('#agent')]
+let roleTrigger = null
+
+function selectRole(id) {
+  if (locked()) return false
+  const c = current()
+  if (c) c.roleId = id
+  else state.draftRoleId = id
+  update()
+  persist()
+  return true
+}
+function closeRolePicker(restoreFocus = false) {
+  if (!roleTrigger) return false
+  const trigger = roleTrigger
+  roleTrigger = null
+  rolePopover.hidePopover()
+  trigger.setAttribute('aria-expanded', 'false')
+  if (restoreFocus) trigger.focus()
+  return true
+}
+function placeRolePicker() {
+  if (!roleTrigger) return
+  const margin = 12,
+    gap = 6,
+    rect = roleTrigger.getBoundingClientRect(),
+    above = rect.top - margin - gap,
+    below = window.innerHeight - rect.bottom - margin - gap,
+    placeAbove = roleTrigger.id === 'agent' ? above >= below : below < above,
+    space = Math.max(0, placeAbove ? above : below)
+  rolePopover.style.setProperty('--role-popover-space', space + 'px')
+  const width = rolePopover.offsetWidth
+  rolePopover.style.left =
+    Math.max(margin, Math.min(rect.left, window.innerWidth - width - margin)) +
+    'px'
+  rolePopover.style.top =
+    (placeAbove
+      ? rect.top - gap - rolePopover.offsetHeight
+      : rect.bottom + gap) + 'px'
+}
+function openRolePicker(trigger, edge) {
+  if (locked()) return
+  closeRolePicker()
+  const active = activeRole().id
+  const options = demRoles.all(state).map((role) => {
+    const option = document.createElement('button')
+    option.type = 'button'
+    option.className = 'role-option'
+    option.dataset.roleId = role.id
+    option.tabIndex = -1
+    option.setAttribute('role', 'option')
+    option.setAttribute('aria-selected', String(role.id === active))
+    option.innerHTML =
+      '<span><strong>' +
+      esc(role.name) +
+      '</strong><small>' +
+      esc(role.description) +
+      '</small></span>' +
+      (role.id === active ? icon('check') : '')
+    option.onclick = () => {
+      selectRole(role.id)
+      closeRolePicker(true)
+    }
+    return option
+  })
+  roleOptions.replaceChildren(...options)
+  roleTrigger = trigger
+  rolePopover.showPopover({ source: trigger })
+  trigger.setAttribute('aria-expanded', 'true')
+  placeRolePicker()
+  const selected = options.find((option) => option.dataset.roleId === active)
+  const focus =
+    edge === 'first' ? options[0] : edge === 'last' ? options.at(-1) : selected
+  focus.focus()
+}
+function setupRolePicker() {
+  for (const trigger of roleTriggers) {
+    trigger.onclick = () => {
+      if (roleTrigger === trigger) closeRolePicker(true)
+      else openRolePicker(trigger)
+    }
+    trigger.onkeydown = (e) => {
+      if (!['ArrowDown', 'ArrowUp'].includes(e.key)) return
+      e.preventDefault()
+      openRolePicker(trigger, e.key === 'ArrowDown' ? 'first' : 'last')
+    }
+  }
+  roleOptions.onkeydown = (e) => {
+    const options = [...roleOptions.children]
+    let target = options.indexOf(document.activeElement)
+    if (e.key === 'ArrowDown') target = Math.min(target + 1, options.length - 1)
+    else if (e.key === 'ArrowUp') target = Math.max(target - 1, 0)
+    else if (e.key === 'Home') target = 0
+    else if (e.key === 'End') target = options.length - 1
+    else return
+    e.preventDefault()
+    options[target].focus()
+  }
+  const dismissOutside = (e) => {
+    if (
+      roleTrigger &&
+      !rolePopover.contains(e.target) &&
+      !roleTriggers.some((trigger) => trigger.contains(e.target))
+    )
+      closeRolePicker()
+  }
+  document.addEventListener('pointerdown', dismissOutside)
+  document.addEventListener('focusin', dismissOutside)
+  window.addEventListener('resize', placeRolePicker)
+}
+function memory() {
+  if (locked()) return
+  popup(
+    'Память',
+    '<div class="note">Здесь можно сохранить предпочтения и факты о себе. Этот текст получит каждая выбранная модель, включая внешние. Не добавляйте пароли и ключи.</div><textarea class="field" id="notes" placeholder="Например, отвечай мне на русском…">' +
+      esc(state.memory) +
+      '</textarea>' +
+      end('Сохранить'),
+  )
+  click('#ok', () => {
+    state.memory = $('#notes').value
+    dialog.close()
+    persist()
+  })
+}
+function update() {
+  const p = server(),
+    empty = !current(),
+    roleLabel = 'DEM · ' + activeRole().name
+  document.body.classList.toggle('connected', !!p && verified === p.id)
+  $('#model span').textContent = p
+    ? modelName(p, state.model)
+    : 'Выбрать модель'
+  $('#model').title = p ? p.name + ' · ' + p.url : 'Подключить сервер'
+  $('#host').innerHTML = p
+    ? esc(p.name) + '<small>' + esc(new URL(p.url).host) + '</small>'
+    : 'Подключить модель'
+  $('#sidebar-role').textContent = roleLabel
+  $('#composer-role').textContent = roleLabel
+  $('#agent').title = roleLabel + ' · Выбрать роль'
+  $('#mode').classList.toggle('active', enabled)
+  $('#welcome').hidden = !empty
+  $('#export').disabled = empty
+  $('#subtitle').textContent = p
+    ? 'Выберите задачу или напишите свой запрос'
+    : 'Подключите Ollama или выберите облачную модель'
+  const cards = [
+    p
+      ? [
+          'code-xml',
+          'Написать код',
+          'Продумать реализацию',
+          () => {
+            if (selectRole('code')) prefill('Помоги реализовать ')
+          },
+        ]
+      : [
+          'plug-zap',
+          'Подключить Ollama',
+          'На этом ПК или в сети',
+          () => editServer(),
+        ],
+    ['folder-open', 'Открыть проект', 'Работа с файлами', chooseFolder],
+    p
+      ? [
+          'pen-line',
+          'Улучшить текст',
+          'Стиль и структура',
+          () => {
+            if (selectRole('editor')) prefill('Отредактируй текст:\n')
+          },
+        ]
+      : ['cloud', 'Облачные модели', 'Вход в браузере или ключ', settings],
+  ]
+  $('#cards').innerHTML = cards
+    .map(
+      ([k, t, d]) =>
+        '<button>' +
+        icon(k) +
+        '<strong>' +
+        t +
+        '</strong><small>' +
+        d +
+        '</small></button>',
+    )
+    .join('')
+  $$('#cards button').forEach((el, i) => (el.onclick = cards[i][3]))
+  $('#hint').textContent = enabled
+    ? 'Модель видит файлы проекта · Запись и команды по подтверждению'
+    : p
+      ? 'Отправка в ' +
+        new URL(p.url).host +
+        ' · Запуск и отправка вывода по подтверждению'
+      : 'История хранится на этом компьютере'
+  if (p?.auth === 'chatgpt') {
+    const hint = $('#hint')
+    if (!enabled)
+      hint.textContent =
+        'Используется план ChatGPT · Запуск и отправка вывода по подтверждению'
+    else hint.append(' · План ChatGPT')
+    hint.insertAdjacentHTML(
+      'beforeend',
+      '<button id="planUsage">Управление лимитами ↗</button>',
+    )
+    click('#planUsage', () => dem.browser('usage'))
+  }
+  $('#runCommand').disabled = busy || running || submitting
+  $('#send').innerHTML = icon(busy ? 'square' : 'arrow-up')
+  $('#runAndAnalyze').disabled = busy || running || submitting
+  $('#send').title = busy ? 'Остановить' : 'Отправить'
+  historyList()
+}
+function historyList() {
+  const q = $('#query').value.toLowerCase(),
+    list = state.chats.filter(
+      (c) =>
+        !q ||
+        c.title.toLowerCase().includes(q) ||
+        c.messages.some((m) => m.text.toLowerCase().includes(q)),
+    )
+  $('#history').innerHTML =
+    list
+      .map(
+        (c) =>
+          '<div class="item ' +
+          (c === current() ? 'on' : '') +
+          '"><button>' +
+          esc(c.title) +
+          '</button><button title="Действия">' +
+          icon('ellipsis') +
+          '</button></div>',
+      )
+      .join('') ||
+    '<div class="note">' +
+      (q ? 'Ничего не найдено' : 'Здесь появятся ваши чаты') +
+      '</div>'
+  $$('.item').forEach((el, i) => {
+    const chat = list[i]
+    el.firstChild.onclick = () => switchChat(chat)
+    el.lastChild.onclick = () => {
+      if (locked()) return
+      popup(
+        'Чат',
+        field('title', 'Название', chat.title) +
+          end(
+            'Сохранить',
+            '<button class="danger" id="delete">Удалить чат</button>',
+          ),
+      )
+      click('#ok', () => {
+        chat.title = $('#title').value.trim() || chat.title
+        dialog.close()
+        historyList()
+        persist()
+      })
+      click('#delete', () => {
+        if (confirm('Удалить этот чат и вложения из истории DEM?')) {
+          state.chats = state.chats.filter((x) => x !== chat)
+          dialog.close()
+          if (state.current === chat.id) switchChat()
+          else {
+            historyList()
+            persist()
+          }
+        }
+      })
+    }
+  })
+}
+function switchChat(chat) {
+  if (locked()) return
+  if ((input.value.trim() || pending.length) && !confirm('Очистить черновик?'))
+    return
+  closeRolePicker()
+  state.current = chat?.id
+  if (!chat) state.draftRoleId = demRoles.defaultId
+  enabled = false
+  pending = []
+  prefill('')
+  attachments()
+  render()
+  persist()
+}
+function prefill(s) {
+  input.value = s
+  input.focus()
+  resize()
+}
+function resize() {
+  input.style.height = 'auto'
+  input.style.height = Math.min(185, input.scrollHeight) + 'px'
+}
+function attachments() {
+  $('#files').innerHTML = pending
+    .map(
+      (f) =>
+        '<button>' + icon('file-text') + esc(f.name) + icon('x') + '</button>',
+    )
+    .join('')
+  $$('#files button').forEach(
+    (b, i) =>
+      (b.onclick = () => {
+        pending.splice(i, 1)
+        attachments()
+      }),
+  )
+}
+function add(files) {
+  if (
+    files.concat(pending).length > 8 ||
+    files.concat(pending).reduce((s, f) => s + f.text.length, 0) > 250000
+  )
+    throw Error('До 8 файлов и 250 000 символов за сообщение')
+  pending.push(...files)
+  attachments()
+  input.focus()
+}
+async function chooseFolder() {
+  if (locked()) return
+  const r = await dem.folder()
+  if (!r) return
+  terminalPath(r.root)
+  project = r.root
+  enabled = false
+  $('#project').hidden = false
+  tree('', r.items)
+  update()
+}
+async function tree(rel, items) {
+  if (!project) return
+  items = [...(items || (await dem.list(rel)))]
+  folder = rel
+  $('#crumb').textContent = rel || project
+  $('#crumb').title = project
+  if (rel)
+    items.unshift({
+      name: '..',
+      dir: true,
+      path: rel.split('/').slice(0, -1).join('/'),
+    })
+  $('#tree').innerHTML =
+    items
+      .map(
+        (x) =>
+          '<button>' +
+          icon(x.dir ? 'folder' : 'file-text') +
+          '<span>' +
+          esc(x.name) +
+          '</span></button>',
+      )
+      .join('') || '<div class="note">Папка пуста</div>'
+  $$('#tree button').forEach(
+    (b, i) =>
+      (b.onclick = async () => {
+        const x = items[i]
+        if (x.dir) return tree(x.path)
+        const text = await dem.view(x.path)
+        popup(
+          x.path,
+          '<pre>' + esc(text) + '</pre>' + end('Прикрепить к сообщению'),
+          true,
+        )
+        click('#ok', () => {
+          add([{ name: x.path, text }])
+          dialog.close()
+        })
+      }),
+  )
+}
+async function toggleMode() {
+  if (locked()) return
+  if (!server()) return settings()
+  if (enabled) {
+    enabled = false
+    update()
+    return
+  }
+  if (!project) await chooseFolder()
+  if (
+    project &&
+    confirm(
+      'Разрешить модели на ' +
+        server().url +
+        ' запрашивать список и содержимое файлов в ' +
+        project +
+        '?\n\nНе выбирайте папки с секретами. Запись и запуск команд в терминале требуют отдельных подтверждений. Для обычного чата с вложениями нажмите «Отмена».',
+    )
+  ) {
+    enabled = true
+    update()
+  }
+}
+function markdown(node, s) {
+  node.innerHTML = DOMPurify.sanitize(marked.parse(s, { breaks: true }), {
+    ALLOWED_TAGS: [
+      'p',
+      'ul',
+      'ol',
+      'li',
+      'pre',
+      'code',
+      'strong',
+      'em',
+      'del',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'hr',
+      'br',
+      'blockquote',
+      'table',
+      'thead',
+      'tbody',
+      'tr',
+      'th',
+      'td',
+    ],
+    ALLOWED_ATTR: [],
+  })
+  for (const block of node.querySelectorAll('pre')) {
+    const code = block.textContent,
+      b = document.createElement('button')
+    b.innerHTML = icon('copy')
+    b.title = 'Копировать код'
+    b.onclick = () => copy(code)
+    block.prepend(b)
+  }
+}
+async function copy(s) {
+  await dem.copy(s)
+  notify('Скопировано')
+}
+const messageRole = (m) =>
+  m.roleName || demRoles.resolve(state, demRoles.defaultId).name
+function message(m) {
+  const el = document.createElement('article')
+  el.className = 'msg ' + m.role
+  if (m.role === 'user') {
+    if (m.files?.length)
+      el.innerHTML =
+        '<div class="tags">' +
+        m.files.map((f) => '<span>' + esc(f.name) + '</span>').join('') +
+        '</div>'
+    el.append(document.createTextNode(m.text))
+  } else {
+    el.innerHTML =
+      '<div class="who"><img src="mark.svg" alt=""><span>DEM</span>' +
+      '<span class="message-role">' +
+      esc(messageRole(m)) +
+      '</span><small>' +
+      esc(m.model) +
+      '</small></div><div class="steps"></div><div class="markdown"></div><div class="status"></div><div class="error"></div><div class="actions"><button>' +
+      icon('copy') +
+      'Копировать</button><button>' +
+      icon('download') +
+      'Сохранить</button></div>'
+    el.querySelector('.steps').textContent = m.steps?.join('\n') || ''
+    el.querySelector('.error').textContent = m.error || ''
+    markdown(el.querySelector('.markdown'), m.text)
+    el.querySelector('.actions').hidden = !m.text
+    el.querySelector('.actions button').onclick = () => copy(m.text)
+    el.querySelector('.actions button:last-child').onclick = () =>
+      dem.export({ name: 'DEM.md', text: m.text })
+  }
+  $('#messages').append(el)
+  return el
+}
+function bottom() {
+  const s = $('#scroll')
+  s.scrollTop = s.scrollHeight
+}
+function render() {
+  update()
+  $('#messages').replaceChildren()
+  current()?.messages.forEach(message)
+  bottom()
+}
+function repaint() {
+  if (!stream) return
+  const { m, el, status } = stream,
+    s = $('#scroll'),
+    follow = s.scrollHeight - s.scrollTop - s.clientHeight < 110
+  el.querySelector('.steps').textContent = m.steps.join('\n')
+  el.querySelector('.status').textContent = status
+  markdown(el.querySelector('.markdown'), m.text)
+  if (follow) bottom()
+}
+function review(data) {
+  if (dialog.open) dialog.close()
+  popup(
+    'Разрешить запись?',
+    '<div class="note">' +
+      esc(data.file) +
+      '</div><div id="review">' +
+      (data.before === null
+        ? ''
+        : '<div>Сейчас<pre>' + esc(data.before) + '</pre></div>') +
+      '<div>Предложение<pre>' +
+      esc(data.content) +
+      '</pre></div></div>' +
+      end(
+        data.before === null ? 'Создать файл' : 'Заменить с копией',
+        '<button id="no">Отклонить</button>',
+      ),
+    true,
+  )
+  dialog.oncancel = (e) => {
+    e.preventDefault()
+    answer(false)
+  }
+  function answer(ok) {
+    dialog.oncancel = null
+    dialog.close()
+    dem.approve(ok)
+  }
+  click('#no', () => answer(false))
+  click('#close', () => answer(false))
+  click('#ok', () => answer(true))
+  $('#no').focus()
+}
+dem.onUpdate((d) => {
+  if (d.terminal) return terminalEvent(d.terminal)
+  if (!stream) return
+  if (d.review) return review(d.review)
+  if (d.text) {
+    stream.m.text += d.text
+    stream.status = ''
+  }
+  if (d.action) stream.m.steps.push(d.action + ' ' + d.path)
+  if (d.status) stream.status = d.status
+  if (d.separator && stream.m.text) stream.m.text += '\n\n'
+  if (!stream.timer)
+    stream.timer = setTimeout(() => {
+      if (stream) {
+        stream.timer = null
+        repaint()
+      }
+    }, 65)
+})
+function serialize(m) {
+  const extra = (m.files || [])
+    .map((f) => '\n\nФайл ' + f.name + ':\n' + f.text)
+    .join('')
+  return { role: m.role, content: m.text + extra }
+}
+async function send(fromTerminal = false) {
+  if (fromTerminal && locked()) return
+  if (busy) return dem.stop()
+  if (running || submitting) return notify('Дождитесь завершения команды')
+  const p = server()
+  if (!p) return settings()
+  const terminalCommand = fromTerminal ? line.value : undefined
+  if (fromTerminal && !terminalCommand.trim()) {
+    line.focus()
+    return notify('Введите команду')
+  }
+  const text = fromTerminal
+    ? 'Проанализируй результат команды из терминала и объясни возможные ошибки.'
+    : input.value.trim()
+  if (!text && !pending.length) return
+  let c = current()
+  if (
+    c &&
+    c.route !== route(p) &&
+    !confirm(
+      'Сменилось подключение. Отправить историю и вложения этого чата в «' +
+        p.name +
+        '» (' +
+        p.url +
+        ', ' +
+        state.model +
+        ')' +
+        '? Для отдельного диалога нажмите «Отмена» и создайте новый чат.',
+    )
+  )
+    return
+  const u = {
+    role: 'user',
+    text: text || 'Изучи вложения',
+    files: fromTerminal ? [] : pending,
+    ...(fromTerminal ? { localOnly: true } : {}),
+  }
+  closeRolePicker()
+  const role = activeRole()
+  if (!c)
+    c = {
+      id: uid(),
+      title: (text || pending[0].name).slice(0, 65),
+      roleId: role.id,
+      messages: [],
+    }
+  state.chats = [c, ...state.chats.filter((x) => x !== c)]
+  state.current = c.id
+  c.route = route(p)
+  c.messages.push(u)
+  const history = c.messages
+    // Keep unsent messages and attachments from previous versions private.
+    .filter((x) => (x === u || !x.localOnly) && (x.role === 'user' || x.text))
+    .map(serialize)
+  const m = {
+    role: 'assistant',
+    name: 'DEM',
+    roleName: role.name,
+    model: modelName(p, state.model),
+    text: '',
+    steps: [],
+  }
+  c.messages.push(m)
+  if (!fromTerminal) {
+    pending = []
+    attachments()
+    prefill('')
+  }
+  busy = true
+  update()
+  message(u)
+  const el = message(m)
+  stream = { m, el, status: 'Ожидание ответа…' }
+  repaint()
+  bottom()
+  try {
+    await persist()
+    const result = await dem.chat({
+      id: p.id,
+      model: state.model,
+      history,
+      system:
+        demRoles.system(role) +
+        (state.memory ? '\nПамять пользователя:\n' + state.memory : ''),
+      folder: enabled ? project : '',
+      terminalCommand,
+    })
+    if (result.profiles) await syncProfiles(result.profiles)
+    m.text = result.text
+    m.steps = result.steps
+    if (result.done) {
+      if (fromTerminal) u.localOnly = false
+      verified = p.id
+    } else if (result.error === 'Остановлено') m.error = result.error
+    else throw Error(result.error)
+  } catch (err) {
+    m.error = err.message
+    verified = ''
+    if (enabled && /tools|function calling|инструмент/i.test(m.error))
+      m.error += ' Если модель не поддерживает инструменты, отключите «Проект».'
+  } finally {
+    clearTimeout(stream.timer)
+    stream.status = ''
+    repaint()
+    stream = null
+    el.querySelector('.error').textContent = m.error || ''
+    el.querySelector('.actions').hidden = !m.text
+    busy = false
+    update()
+    if (enabled) tree(folder)
+    await persist()
+  }
+}
+const panel = $('#terminal'),
+  line = $('#commandLine'),
+  log = $('#termLog')
+let recent = [],
+  cursor = 0,
+  running = false,
+  submitting = false
+function terminalOpen(open, focus = false) {
+  panel.hidden = !open
+  $('#terminalToggle').classList.toggle('active', open)
+  $('main').classList.toggle('withTerm', open)
+  if (open) {
+    log.scrollTop = log.scrollHeight
+    if (focus) line.focus()
+  }
+}
+function terminalPath(cwd) {
+  $('#termDir').textContent = cwd
+  $('#termDir').title = cwd + ' · Выбрать папку проекта'
+}
+function logLine(text, cls) {
+  const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 50
+  if (cls === 'chunk' && log.lastElementChild?.className === 'chunk') {
+    log.lastElementChild.firstChild.appendData(text)
+  } else {
+    const part = document.createElement('div')
+    part.className = cls
+    part.textContent = text
+    log.append(part)
+  }
+  while (log.childElementCount > 120) log.firstElementChild.remove()
+  if (follow) log.scrollTop = log.scrollHeight
+}
+function terminalEvent(d) {
+  if (d.kind === 'text') return logLine(d.text, 'chunk')
+  if (d.kind === 'start' || d.kind === 'denied') {
+    terminalOpen(true)
+    if (d.kind === 'denied') {
+      logLine('Запуск отклонён. Команда не выполнялась.', 'result')
+      return
+    }
+    running = true
+    if (d.server && stream) {
+      stream.status = 'Выполняю скрипт…'
+      repaint()
+    }
+    logLine(
+      (d.server ? d.source + ' · ' : '') + d.cwd + ' > ' + d.command,
+      'submitted',
+    )
+    if (!d.server || d.source === 'Терминал') {
+      if (recent.at(-1) !== d.command) recent.push(d.command)
+      recent = recent.slice(-50)
+      cursor = recent.length
+      if (line.value === d.command) line.value = ''
+      sizeLine()
+    }
+  }
+  if (d.kind === 'end') {
+    running = false
+    logLine(d.summary, d.code === 0 && !d.stopped ? 'result' : 'result error')
+  }
+  $('#termStop').disabled = !running
+  $('#runAndAnalyze').disabled = busy || running || submitting
+  $('#runCommand').disabled = busy || running || submitting
+  $('#terminalToggle').classList.toggle('working', running)
+}
+function sizeLine() {
+  line.style.height = 'auto'
+  line.style.height = Math.min(line.scrollHeight, 92) + 'px'
+}
+async function submitCommand() {
+  if (running || submitting || locked() || !line.value.trim()) return
+  submitting = true
+  $('#runAndAnalyze').disabled = true
+  $('#runCommand').disabled = true
+  try {
+    terminalPath(await dem.command(line.value))
+    if (project) tree(folder)
+  } finally {
+    submitting = false
+    $('#runAndAnalyze').disabled = running
+    $('#runCommand').disabled = running
+    line.focus()
+  }
+}
+function setupTerminal() {
+  click('#terminalToggle', () => terminalOpen(panel.hidden, true))
+  click('#termClose', () => terminalOpen(false))
+  click('#termMax', () => panel.classList.toggle('large'))
+  click('#termStop', () => dem.interrupt())
+  click('#termDir', chooseFolder)
+  click('#termCopy', () => copy(log.innerText))
+  click('#termClear', () => {
+    log.replaceChildren()
+    recent = []
+    cursor = 0
+  })
+  click('#runCommand', submitCommand)
+  click('#runAndAnalyze', () => send(true))
+  line.oninput = sizeLine
+  line.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      submitCommand()
+    }
+    if (
+      e.ctrlKey &&
+      e.code === 'KeyC' &&
+      running &&
+      line.selectionStart === line.selectionEnd
+    ) {
+      e.preventDefault()
+      dem.interrupt()
+    }
+    if (
+      !line.value.includes('\n') &&
+      ['ArrowUp', 'ArrowDown'].includes(e.key)
+    ) {
+      e.preventDefault()
+      cursor = Math.max(
+        0,
+        Math.min(recent.length, cursor + (e.key === 'ArrowUp' ? -1 : 1)),
+      )
+      line.value = recent[cursor] || ''
+      sizeLine()
+    }
+  }
+}
+
+async function boot() {
+  setupTerminal()
+  terminalPath(await dem.terminalInfo())
+  $$('[data-icon]').forEach((x) =>
+    x.insertAdjacentHTML('afterbegin', icon(x.dataset.icon)),
+  )
+  const data = await dem.load()
+  vendors = data.presets
+  if (data.state) {
+    state = structuredClone(data.state)
+    if (demRoles.migrate(state)) persist()
+  }
+  await syncProfiles(data.profiles)
+  click('#new', () => switchChat())
+  click('#find', () => {
+    $('#query').hidden = !$('#query').hidden
+    $('#query').value = ''
+    historyList()
+    $('#query').focus()
+  })
+  $('#query').oninput = historyList
+  click('#collapse', () => {
+    $('#side').hidden = true
+    $('#expand').hidden = false
+  })
+  click('#expand', () => {
+    $('#side').hidden = false
+    $('#expand').hidden = true
+  })
+  click('#bottom', settings)
+  click('#connections', settings)
+  click('#model', chooseModel)
+  click('#memory', memory)
+  setupRolePicker()
+  click('#workspace', () => ($('#project').hidden = !$('#project').hidden))
+  click('#closePanel', () => ($('#project').hidden = true))
+  click('#refresh', () => tree(folder))
+  click('#choose', chooseFolder)
+  click('#mode', toggleMode)
+  click('#attach', async () => add(await dem.pick()))
+  click('#send', () => send())
+  click('#export', () => {
+    const c = current()
+    dem.export({
+      name: 'DEM-chat.md',
+      text:
+        '# ' +
+        c.title +
+        '\n\n' +
+        c.messages
+          .map(
+            (m) =>
+              '## ' +
+              (m.role === 'user'
+                ? 'Вы'
+                : ['DEM', messageRole(m), m.model]
+                    .filter(Boolean)
+                    .join(' · ')) +
+              '\n\n' +
+              serialize(m).content,
+          )
+          .join('\n\n'),
+    })
+  })
+  input.oninput = resize
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault()
+      if (!busy) send()
+    }
+  }
+  document.addEventListener('keydown', (e) => {
+    if (dialog.open) return
+    if (e.key === 'Escape' && closeRolePicker(true)) {
+      e.preventDefault()
+      return
+    }
+    if (e.ctrlKey && e.code === 'Backquote') {
+      e.preventDefault()
+      terminalOpen(panel.hidden, true)
+      return
+    }
+    if (e.key === 'Escape' && busy) dem.stop()
+    if (e.ctrlKey && e.code === 'KeyN') {
+      e.preventDefault()
+      switchChat()
+    }
+    if (e.ctrlKey && e.code === 'K') {
+      e.preventDefault()
+      chooseModel()
+    }
+  })
+  render()
+  input.focus()
+}
+boot()

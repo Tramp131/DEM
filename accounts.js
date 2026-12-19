@@ -1,0 +1,357 @@
+'use strict'
+const api = require('./provider')
+const responses = require('./responses')
+const oauth = require('./oauth')
+const { randomUUID } = require('node:crypto')
+const presets = [
+  {
+    id: 'openai',
+    name: 'ChatGPT',
+    vendor: 'OpenAI',
+    type: 'openai',
+    url: 'https://api.openai.com/v1',
+    keys: 'https://platform.openai.com/api-keys',
+    prefix: 'openai/gpt-',
+    examples: ['gpt-4.1-mini', 'gpt-4o-mini'],
+  },
+  {
+    id: 'claude',
+    name: 'Claude',
+    vendor: 'Anthropic',
+    type: 'anthropic',
+    url: 'https://api.anthropic.com/v1',
+    keys: 'https://platform.claude.com/keys/api-keys',
+    prefix: 'anthropic/claude-',
+    examples: ['claude-sonnet-4-6', 'claude-opus-4-6'],
+  },
+  {
+    id: 'gemini',
+    name: 'Gemini',
+    vendor: 'Google',
+    type: 'openai',
+    url: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    keys: 'https://aistudio.google.com/apikey',
+    prefix: 'google/gemini-',
+    examples: ['gemini-2.5-flash', 'gemini-2.5-pro'],
+  },
+  {
+    id: 'glm',
+    name: 'GLM',
+    vendor: 'Z.ai',
+    type: 'openai',
+    url: 'https://api.z.ai/api/paas/v4',
+    keys: 'https://z.ai/manage-apikey/apikey-list',
+    prefix: 'z-ai/glm-',
+    examples: ['glm-5.3', 'glm-5', 'glm-4.7', 'glm-4.6'],
+  },
+  {
+    id: 'deepseek',
+    name: 'DeepSeek',
+    vendor: 'DeepSeek',
+    type: 'openai',
+    url: 'https://api.deepseek.com/v1',
+    keys: 'https://platform.deepseek.com/api_keys',
+    prefix: 'deepseek/deepseek-',
+    examples: ['deepseek-v4-pro', 'deepseek-flash'],
+  },
+]
+const routes = {
+  router: 'https://openrouter.ai/api/v1',
+  chatgpt: 'https://api.openai.com/v1',
+}
+function catalog(ids, provider) {
+  const skip =
+    /safeguard|embedding|image|audio|speech|transcribe|tts|realtime|search-preview|moderation|instruct|batch|video|ocr|banana|robotics|computer-use|:preview|codex|(^|-)live(-|$)/i
+  const filter = (id) => !skip.test(id) && !id.includes(':')
+  if (provider === 'router') {
+    return presets.flatMap((spec) =>
+      ids
+        .filter((id) => id.startsWith(spec.prefix) && filter(id))
+        .sort((a, b) => {
+          const major = (id) =>
+            Number(
+              id.slice(spec.prefix.length).match(/^(?:[a-z]+-)?v?(\d+)/)?.[1] ||
+                0,
+            )
+          return (
+            major(b) - major(a) || b.localeCompare(a, 'en', { numeric: true })
+          )
+        }),
+    )
+  }
+  if (!provider) return ids
+  const spec = presets.find((x) => x.id === provider)
+  const filtered = ids.filter(
+    (id) => filter(id) && (provider !== 'openai' || /^(gpt-|o[134])/.test(id)),
+  )
+  return filtered.sort(
+    (a, b) =>
+      Number(spec?.examples.includes(b)) - Number(spec?.examples.includes(a)) ||
+      b.localeCompare(a, 'en', { numeric: true }),
+  )
+}
+function createAccounts({ safeStorage, open, read, write, getHost }) {
+  let pending
+  const locks = new Set()
+  const profile = (id) => {
+    const p = read().find((x) => x.id === id)
+    if (!p) throw Error('Выберите подключение')
+    return p
+  }
+  const visible = () =>
+    read().map(({ cipher, ...rest }) => ({
+      ...rest,
+      hasKey: !!cipher && !rest.signedOut,
+    }))
+  function commit(p) {
+    write([p, ...read().filter((x) => x.id !== p.id)])
+    return visible()
+  }
+  function encrypt(value) {
+    if (!safeStorage.isEncryptionAvailable())
+      throw Error('Защищённое хранилище недоступно')
+    return safeStorage.encryptString(value).toString('base64')
+  }
+  function secret(p) {
+    if (!p?.cipher) return ''
+    try {
+      return safeStorage.decryptString(Buffer.from(p.cipher, 'base64'))
+    } catch {
+      throw Error('Не удалось открыть ключ. Подключитесь заново.')
+    }
+  }
+  function draft(d) {
+    const old = d.id ? profile(d.id) : null
+    if (old?.auth)
+      throw Error('Изменение адреса для входа через браузер запрещено')
+    const preset = presets.find((x) => x.id === d.preset)
+    if (d.preset && !preset) throw Error('Неизвестный провайдер')
+    const type = preset?.type || d.type
+    const url = api.normalize(type, preset?.url || d.url)
+    const same = old && old.type === type && old.url === url
+    const key = d.clearKey ? '' : d.key?.trim() || (same ? secret(old) : '')
+    if (preset && !key)
+      throw Error('Вставьте ключ из кабинета ' + preset.vendor)
+    if (
+      key &&
+      url.startsWith('http:') &&
+      !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
+    )
+      throw Error('Для передачи ключа по сети используйте HTTPS')
+    return {
+      id: old?.id || randomUUID(),
+      type,
+      url,
+      preset: preset?.id,
+      name: d.name.trim() || preset?.name || new URL(url).host,
+      model: d.model.trim(),
+      key,
+    }
+  }
+  function store(data) {
+    const { key, ...p } = draft(data)
+    if (!p.model) throw Error('Выберите модель или введите название')
+    if (key) p.cipher = encrypt(key)
+    p.models = [...new Set([p.model, ...data.models])]
+    return commit(p)
+  }
+  async function exclusive(id, fn) {
+    if (locks.has(id)) throw Error('Дождитесь завершения операции')
+    locks.add(id)
+    try {
+      return await fn()
+    } finally {
+      locks.delete(id)
+    }
+  }
+  function forgetTokens(p, record) {
+    const cipher = encrypt(
+      JSON.stringify({ clientId: record.clientId, subject: record.subject }),
+    )
+    return commit({
+      ...p,
+      cipher,
+      signedOut: true,
+      planDisabled: !!record.planDisabled,
+      models: [],
+      model: '',
+      labels: {},
+    })
+  }
+  async function active(id, force = false) {
+    return exclusive(id, async () => {
+      const p = profile(id)
+      if (!p.auth) return { ...p, key: secret(p) }
+      if (
+        !Object.hasOwn(routes, p.auth) ||
+        p.url !== routes[p.auth] ||
+        p.signedOut
+      )
+        throw Error('Войдите снова через «Подключения»')
+      let record = JSON.parse(secret(p))
+      if (
+        p.auth === 'chatgpt' &&
+        (force || record.expires < Date.now() + 90000)
+      ) {
+        try {
+          if (!record.refresh)
+            throw Object.assign(
+              Error('Войдите снова в ChatGPT через «Подключения».'),
+              { expired: true },
+            )
+          record = await oauth.renew(record)
+          if (record.planDisabled)
+            throw Object.assign(
+              Error(
+                'План ChatGPT недоступен. Проверьте разрешения в «Подключениях».',
+              ),
+              { expired: true },
+            )
+        } catch (e) {
+          if (e.expired) forgetTokens(p, record)
+          throw e
+        }
+        commit({ ...p, cipher: encrypt(JSON.stringify(record)) })
+      }
+      return {
+        ...p,
+        type: p.auth === 'chatgpt' ? 'responses' : 'openai',
+        url: routes[p.auth],
+        key: record.access,
+      }
+    })
+  }
+  async function refreshList(p, key) {
+    let models, labels
+    if (p.auth === 'chatgpt') {
+      const entries = await responses.models({ key })
+      models = entries.map((x) => x.id)
+      labels = Object.fromEntries(entries.map((x) => [x.id, x.name]))
+    } else
+      models = catalog(
+        await api.models({ type: 'openai', url: routes.router, key }),
+        'router',
+      )
+    if (!models.length)
+      throw Error('В этом аккаунте нет доступных моделей для чата.')
+    return {
+      ...p,
+      models,
+      labels,
+      model: models.includes(p.model) ? p.model : models[0],
+    }
+  }
+  async function reload(id) {
+    for (let attempt = 0; ; attempt++) {
+      const { key } = await active(id, attempt > 0)
+      try {
+        return await exclusive(id, async () => {
+          const p = profile(id)
+          if (!p.auth) throw Error('Выберите вход через браузер')
+          return commit(await refreshList(p, key))
+        })
+      } catch (e) {
+        if (!e.expired || attempt) throw e
+      }
+    }
+  }
+  async function login({ kind, id }) {
+    if (pending) throw Error('Вход уже начат')
+    const old = id ? profile(id) : null
+    if (!Object.hasOwn(routes, kind) || (old && old.auth !== kind))
+      throw Error('Неверный тип аккаунта')
+    if (!safeStorage.isEncryptionAvailable())
+      throw Error('Защищённое хранилище недоступно')
+    const previous =
+      old && kind === 'chatgpt' ? JSON.parse(secret(old)) : undefined
+    if (previous && old.planDisabled) previous.planDisabled = true
+    const controller = new AbortController()
+    return exclusive(id || 'new', async () => {
+      pending = controller
+      try {
+        const record = await oauth.begin({
+          kind,
+          open,
+          hostId: kind === 'chatgpt' ? getHost() : undefined,
+          previous,
+          signal: controller.signal,
+        })
+        if (controller.signal.aborted) throw Error('Вход отменён')
+        let ordinal = 1
+        const base = kind === 'chatgpt' ? 'ChatGPT' : 'OpenRouter'
+        while (read().some((x) => x.name === base + ' · ' + ordinal)) ordinal++
+        const p = {
+          id: id || randomUUID(),
+          name: old?.name || base + ' · ' + ordinal,
+          type: kind === 'chatgpt' ? 'responses' : 'openai',
+          auth: kind,
+          url: routes[kind],
+          cipher: encrypt(JSON.stringify(record)),
+          model: old?.model || '',
+          models: [],
+        }
+        if (record.planDisabled) {
+          return {
+            profiles: forgetTokens(p, record),
+            id: p.id,
+            error:
+              'ChatGPT подтвердил вход без доступа к плану. Подключитесь заново с разрешением на использование плана или выберите API OpenAI.',
+          }
+        }
+        // Store the rotating credential before making the first catalog request.
+        commit(p)
+        try {
+          const next = await refreshList(p, record.access)
+          return { profiles: commit(next), id: p.id }
+        } catch (e) {
+          return { profiles: visible(), id: p.id, error: e.message }
+        }
+      } finally {
+        pending = null
+      }
+    })
+  }
+  async function remove({ id, signOut }) {
+    return exclusive(id, async () => {
+      const p = profile(id)
+      let warning = ''
+      if (p.auth === 'chatgpt' && !p.signedOut) {
+        const record = JSON.parse(secret(p))
+        if (!(await oauth.revoke(record)))
+          warning =
+            'Сеанс удалён на этом ПК. Отзыв на сервере не подтверждён. Проверьте доступ в настройках ChatGPT.'
+        if (signOut) {
+          return { profiles: forgetTokens(p, record), warning }
+        }
+      }
+      write(read().filter((x) => x.id !== id))
+      return { profiles: visible(), warning }
+    })
+  }
+  function browser(id) {
+    const url =
+      presets.find((x) => x.id === id)?.keys ||
+      (id === 'usage'
+        ? 'https://chatgpt.com/settings/usage'
+        : id === 'router'
+          ? 'https://openrouter.ai/settings/keys'
+          : null)
+    if (!url) throw Error('Неизвестный кабинет')
+    return open(url)
+  }
+  async function probe(d) {
+    return catalog(await api.models(draft(d)), d.preset)
+  }
+  return {
+    visible,
+    store,
+    probe,
+    active,
+    login,
+    cancel: () => pending?.abort(),
+    reload,
+    remove,
+    browser,
+  }
+}
+module.exports = { createAccounts, presets, catalog }

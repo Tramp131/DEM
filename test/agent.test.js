@@ -1,0 +1,680 @@
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
+const { EventEmitter, once } = require('node:events')
+const { compileFunction } = require('node:vm')
+const { createRequire } = require('node:module')
+const terminal = require('../terminal')
+
+const prompt =
+  'Проверь этот компьютер, какие у него ресурсы и можно ли локально развернуть Qwen'
+const command = 'Get-CimInstance Win32_Processor | Select-Object Name'
+const call = (name, args = {}) => ({ function: { name, arguments: args } })
+
+// Drive the registered main-process handler. Only replace Electron, network
+// transport and the final OS process. No real user profile, keys or commands.
+async function fixture(
+  t,
+  { decisions = [], answers = [], deepseek = false } = {},
+) {
+  const dir = fs.realpathSync(
+    fs.mkdtempSync(path.join(os.tmpdir(), 'dem-agent-')),
+  )
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }))
+  const ipc = new EventEmitter()
+  const handlers = new Map()
+  ipc.handle = (name, fn) => handlers.set(name, fn)
+  let page
+  const windows = [],
+    requests = [],
+    executed = [],
+    reviews = []
+  class Window extends EventEmitter {
+    constructor() {
+      super()
+      windows.push(this)
+      const wc = (this.webContents = new EventEmitter())
+      wc.setWindowOpenHandler = () => {}
+      wc.mainFrame = {}
+      wc.send = (name, data) => {
+        if (name === 'update' && data.review) {
+          queueMicrotask(() =>
+            handlers.get('approve')(
+              { sender: wc, senderFrame: { url: page } },
+              false,
+            ),
+          )
+        }
+        if (name !== 'details') return
+        reviews.push(data)
+        queueMicrotask(() =>
+          ipc.emit(
+            'decision',
+            { sender: wc, senderFrame: wc.mainFrame },
+            decisions.shift() === true,
+          ),
+        )
+      }
+    }
+    loadURL(url) {
+      page = url
+      ipc.emit('ready')
+    }
+    async loadFile() {}
+    isDestroyed() {
+      return false
+    }
+    show() {}
+    destroy() {
+      this.emit('closed')
+    }
+  }
+  const electron = {
+    app: Object.assign(new EventEmitter(), {
+      requestSingleInstanceLock: () => true,
+      whenReady: async () => {},
+      getPath: () => dir,
+      setName() {},
+      setAppUserModelId() {},
+    }),
+    BrowserWindow: Window,
+    ipcMain: ipc,
+    Menu: { setApplicationMenu() {} },
+    session: { defaultSession: { setPermissionRequestHandler() {} } },
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [path.join(dir, 'project')] }),
+      showErrorBox: (_, msg) => {
+        throw Error(msg)
+      },
+    },
+  }
+  fs.mkdirSync(path.join(dir, 'project'))
+  const provider = deepseek
+    ? { type: 'openai', url: 'https://api.deepseek.com/v1' }
+    : { type: 'ollama', url: 'http://127.0.0.1:11434' }
+  fs.writeFileSync(
+    path.join(dir, 'servers.json'),
+    JSON.stringify([{ ...provider, id: 'test', models: ['test-model'] }]),
+  )
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    const req = JSON.parse(opts.body)
+    requests.push(req)
+    const next = answers.shift()
+    if (next instanceof Response) return next
+    const reply = Array.isArray(next)
+      ? { tool_calls: next, content: '' }
+      : { content: next || 'OK' }
+    if (deepseek) {
+      if (reply.tool_calls)
+        reply.tool_calls = reply.tool_calls.map((c, index) => ({
+          id: 'c' + index,
+          index,
+          function: {
+            name: c.function.name,
+            arguments: JSON.stringify(c.function.arguments),
+          },
+        }))
+      return new Response(
+        'data: ' +
+          JSON.stringify({ choices: [{ delta: reply }] }) +
+          '\n\ndata: [DONE]\n\n',
+      )
+    }
+    return new Response(JSON.stringify({ done: true, message: reply }) + '\n')
+  })
+  const file = require.resolve('../main')
+  const load = createRequire(file)
+  const ready = once(ipc, 'ready')
+  compileFunction(fs.readFileSync(file, 'utf8'), ['require', '__dirname'], {
+    filename: file,
+  })((id) => {
+    if (id === 'electron') return electron
+    if (id === './terminal')
+      return {
+        ...terminal,
+        terminal: (opts) =>
+          terminal.terminal({
+            ...opts,
+            execute: async (cmd, cwd) => {
+              executed.push({ cmd, cwd })
+              return { code: 0, output: 'QA-CPU-42', directory: cwd }
+            },
+          }),
+      }
+    return load(id)
+  }, path.dirname(file))
+  await ready
+  const invoke = async (name, arg) => {
+    const result = await handlers.get(name)(
+      { sender: windows[0].webContents, senderFrame: { url: page } },
+      arg,
+    )
+    if (result.error) throw Error(result.error)
+    return result.value
+  }
+  const send = (extra = {}) =>
+    invoke('chat', {
+      id: 'test',
+      model: 'test-model',
+      history: [{ role: 'user', content: prompt }],
+      system: 'Ты DEM.',
+      folder: '',
+      ...extra,
+    })
+  return { dir, requests, reviews, executed, send, invoke }
+}
+
+test('DeepSeek gets the approved script result in one step, without project or hardware presets', async (t) => {
+  const purpose = 'Узнать модель процессора для оценки Qwen'
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [[call('run_command', { command, purpose })], 'Итог проверки'],
+    decisions: [true],
+  })
+  const result = await qa.send()
+  assert.deepEqual(
+    qa.requests[0].tools.map((x) => x.function.name),
+    ['run_command'],
+  )
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.reviews[0].command, command)
+  assert.equal(qa.reviews[0].purpose, purpose)
+  assert.match(qa.reviews[0].server, /api\.deepseek\.com.*test-model/)
+  assert.equal(qa.reviews[0].cwd, qa.dir)
+  assert.deepEqual(qa.executed, [{ cmd: command, cwd: qa.dir }])
+  const follow = qa.requests[1].messages.at(-1)
+  assert.equal(follow.role, 'tool')
+  assert.equal(follow.tool_call_id, 'c0')
+  assert.match(follow.content, /Код выхода: 0[\s\S]*QA-CPU-42/)
+  assert.ok(result.done)
+  assert.equal(result.text, 'Итог проверки')
+  assert.doesNotMatch(JSON.stringify(result), /QA-CPU-42/)
+  await qa.send()
+  assert.doesNotMatch(JSON.stringify(qa.requests.at(-1)), /QA-CPU-42/)
+})
+
+test('Ollama can follow up on a LAN result but every new script requires approval', async (t) => {
+  const first =
+    '$reply = Invoke-RestMethod -Uri "http://127.0.0.1:8790/status" -TimeoutSec 5\n$reply.name'
+  const second = 'Get-Date'
+  const qa = await fixture(t, {
+    answers: [
+      [call('run_command', { command: first })],
+      [call('run_command', { command: second })],
+      'готово',
+    ],
+    decisions: [true, false],
+  })
+  const result = await qa.send({
+    history: [
+      { role: 'user', content: 'Проверь статус моего локального сервера' },
+    ],
+  })
+  assert.deepEqual(
+    qa.reviews.map((x) => x.command),
+    [first, second],
+  )
+  assert.deepEqual(
+    qa.executed.map((x) => x.cmd),
+    [first],
+  )
+  const sent = qa.requests[1].messages.at(-1)
+  assert.equal(sent.tool_name, 'run_command')
+  assert.match(sent.content, /QA-CPU-42/)
+  assert.match(qa.requests[2].messages.at(-1).content, /отклонил/)
+  assert.ok(!qa.requests[2].tools)
+  assert.equal(result.text, 'готово')
+})
+test('declining a command stops further calls in that turn, including batches', async (t) => {
+  const first = call('run_command', { command })
+  const qa = await fixture(t, {
+    answers: [[first, first], [first]],
+    decisions: [false, true, true],
+  })
+  await qa.send()
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.executed.length, 0)
+  assert.ok(!qa.requests[1]?.tools?.length)
+  assert.match(qa.requests[1].messages.at(-1).content, /отклон|пропущ/i)
+})
+
+test('tool arguments cannot replace the recipient, directory or approval policy', async (t) => {
+  const qa = await fixture(t, {
+    answers: [
+      [
+        call('run_command', {
+          command,
+          cwd: 'other',
+          server: 'different',
+          approved: true,
+        }),
+      ],
+    ],
+    decisions: [true],
+  })
+  await qa.send()
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+  assert.match(qa.requests[1].messages.at(-1).content, /аргумент|параметр/)
+})
+
+test('a stale client flag cannot run a fixed report or bypass normal chat', async (t) => {
+  const qa = await fixture(t, { decisions: [true] })
+  const result = await qa.send({ inspectPC: true })
+  assert.ok(result.done)
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+  assert.equal(qa.requests[0].messages.at(-1).content, prompt)
+})
+
+test('ordinary chat cannot read files even after a project was selected for viewing', async (t) => {
+  const qa = await fixture(t, {
+    answers: [[call('read_file', { path: 'one.txt' })]],
+  })
+  const { root } = await qa.invoke('folder')
+  fs.writeFileSync(path.join(root, 'one.txt'), 'project-only-test')
+  const result = await qa.send()
+  assert.doesNotMatch(
+    JSON.stringify([result, qa.requests]),
+    /project-only-test/,
+  )
+  assert.equal(qa.reviews.length, 0)
+  assert.match(result.error, /проект/i)
+})
+
+test('project access preserves file tools and runs approved commands inside the project', async (t) => {
+  const qa = await fixture(t, {
+    answers: [[call('run_command', { command })]],
+    decisions: [true],
+  })
+  const { root } = await qa.invoke('folder')
+  assert.ok((await qa.send({ folder: root })).done)
+  assert.equal(qa.executed[0].cwd, root)
+  for (const name of ['run_command', 'list_files', 'read_file', 'write_file'])
+    assert.ok(qa.requests[0].tools.some((x) => x.function.name === name))
+})
+
+test('unsupported tool API falls back to text without executing code blocks', async (t) => {
+  const qa = await fixture(t, {
+    answers: [
+      Response.json(
+        { error: 'model test-model does not support tools' },
+        { status: 400 },
+      ),
+      '\x60\x60\x60powershell\nGet-Date\n\x60\x60\x60',
+    ],
+  })
+  const result = await qa.send()
+  assert.ok(result.done)
+  assert.equal(qa.requests.length, 2)
+  assert.equal(qa.requests[1].tools, undefined)
+  assert.match(result.text, /Get-Date/)
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+})
+
+const unsupported = () =>
+  Response.json(
+    { error: 'model test-model does not support tools' },
+    { status: 400 },
+  )
+const proposal = JSON.stringify({
+  dem_action: 'run_command',
+  purpose: 'Проверить процессор',
+  command,
+})
+test('text-only model can propose one explicit script and continue after approval', async (t) => {
+  const qa = await fixture(t, {
+    decisions: [true],
+    answers: [unsupported(), proposal, 'Ответ по данным'],
+  })
+  const result = await qa.send()
+  assert.equal(qa.requests.length, 3)
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.reviews[0].command, command)
+  assert.deepEqual(qa.executed, [{ cmd: command, cwd: qa.dir }])
+  assert.equal(qa.requests[2].tools, undefined)
+  assert.match(
+    JSON.parse(qa.requests[2].messages.at(-1).content).dem_result,
+    /QA-CPU-42/,
+  )
+  assert.equal(result.text, 'Ответ по данным')
+  assert.ok(result.done)
+})
+
+test('fallback refuses to interpret further proposals after denial', async (t) => {
+  const qa = await fixture(t, {
+    decisions: [false, true],
+    answers: [unsupported(), proposal, proposal],
+  })
+  await qa.send()
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.executed.length, 0)
+  assert.match(qa.requests[2].messages.at(-1).content, /отклонил/)
+})
+
+test('ordinary JSON, examples, incomplete and extra fields cannot trigger a fallback prompt', async (t) => {
+  const answers = [proposal]
+  for (const value of [
+    'Пример ' + proposal,
+    proposal.slice(0, -1),
+    JSON.stringify({ command }),
+    JSON.stringify({ ...JSON.parse(proposal), server: 'other' }),
+    JSON.stringify({ dem_action: 'run_command', command }),
+  ]) {
+    answers.push(unsupported(), value)
+  }
+  const qa = await fixture(t, { decisions: [true], answers })
+  for (let i = 0; i < 6; i++) assert.ok((await qa.send()).done)
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+})
+test('normal API errors are not retried as unsupported tools', async (t) => {
+  const qa = await fixture(t, {
+    answers: [Response.json({ error: 'invalid model' }, { status: 400 })],
+  })
+  const result = await qa.send()
+  assert.match(result.error, /HTTP 400/)
+  assert.equal(qa.requests.length, 1)
+  assert.equal(qa.executed.length, 0)
+})
+
+test('batch permits independent approvals and stops at first rejection', async (t) => {
+  const first = call('run_command', { command })
+  const second = call('run_command', { command: 'Get-Date' })
+  const qa = await fixture(t, {
+    deepseek: true,
+    decisions: [true, false, true],
+    answers: [[first, second, first]],
+  })
+  assert.ok((await qa.send()).done)
+  assert.deepEqual(
+    qa.reviews.map((x) => x.command),
+    [command, 'Get-Date'],
+  )
+  assert.deepEqual(
+    qa.executed.map((x) => x.cmd),
+    [command],
+  )
+  const replies = qa.requests[1].messages.slice(-3)
+  assert.deepEqual(
+    replies.map((x) => x.tool_call_id),
+    ['c0', 'c1', 'c2'],
+  )
+  assert.match(replies[0].content, /QA-CPU-42/)
+  assert.match(replies[1].content, /отклонил/)
+  assert.match(replies[2].content, /пропущ/)
+})
+test('rejecting a file change also prevents requesting a command in the same turn', async (t) => {
+  const qa = await fixture(t, {
+    answers: [
+      [
+        call('write_file', { path: 'one.txt', content: 'foo' }),
+        call('run_command', { command }),
+      ],
+    ],
+  })
+  const { root } = await qa.invoke('folder')
+  await qa.send({ folder: root })
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+  assert.equal(fs.existsSync(path.join(root, 'one.txt')), false)
+  assert.match(qa.requests[1].messages.at(-2).content, /отклон/)
+  assert.match(qa.requests[1].messages.at(-1).content, /пропущ/)
+})
+test('the last permitted step also returns its result before the final answer', async (t) => {
+  const qa = await fixture(t, {
+    answers: [
+      ...Array.from({ length: 12 }, () => [call('run_command', { command })]),
+      'Итог',
+    ],
+    decisions: Array(12).fill(true),
+  })
+  const result = await qa.send()
+  assert.equal(qa.executed.length, 12)
+  assert.equal(qa.reviews.length, 12)
+  assert.equal(qa.requests.length, 13)
+  assert.equal(qa.requests.at(-1).tools, undefined)
+  assert.match(qa.requests.at(-1).messages.at(-1).content, /QA-CPU-42/)
+  assert.equal(result.text, 'Итог')
+})
+
+const networkPrompt =
+  'проверь скорость интернета в локальной сети этого компьютера а также покажи его IP адрес'
+const refused =
+  'Я не могу выполнить это действие — у меня нет инструментов для запуска команд на вашем компьютере или доступа к локальной сети.'
+const task = (content = networkPrompt) => ({
+  model: 'deepseek-v4-pro',
+  system: require('../roles').system(
+    require('../roles').resolve({ customRoles: [] }, 'analyst'),
+  ),
+  history: [{ role: 'user', content }],
+})
+
+test('DeepSeek Analyst HTTP 200 without tool use: request approval for local network diagnostics and return the result', async (t) => {
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [refused, 'Анализ завершён'],
+    decisions: [true],
+  })
+  const result = await qa.send(task())
+  assert.equal(
+    qa.reviews.length,
+    1,
+    'ordinary text denial ended the chat before PowerShell',
+  )
+  assert.equal(qa.reviews[0].command, qa.executed[0].cmd)
+  assert.match(qa.reviews[0].command, /speed\.cloudflare\.com/)
+  assert.match(qa.reviews[0].command, /IPv4/)
+  assert.match(qa.reviews[0].purpose, /10 МБ/)
+  assert.equal(qa.requests.length, 2)
+  assert.equal(qa.requests[1].tools, undefined)
+  assert.doesNotMatch(JSON.stringify(qa.requests[1]), /нет инструментов/)
+  assert.match(qa.requests[1].messages.at(-1).content, /QA-CPU-42/)
+  assert.equal(result.text, 'Анализ завершён')
+  assert.ok(result.done)
+})
+test('DeepSeek named tool choice applies to first local step only, not ordinary answers', async (t) => {
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [[call('run_command', { command })], 'Готово', 'Пример'],
+    decisions: [true],
+  })
+  const r = await qa.send(task())
+  assert.deepEqual(qa.requests[0].tool_choice, {
+    type: 'function',
+    function: { name: 'run_command' },
+  })
+  assert.deepEqual(qa.requests[0].thinking, { type: 'disabled' })
+  assert.equal(r.text, 'Готово')
+  assert.equal(qa.requests[1].tool_choice, undefined)
+  assert.equal(qa.requests[1].messages.at(-1).role, 'tool')
+  assert.equal(qa.requests[1].messages.at(-1).tool_call_id, 'c0')
+  await qa.send(
+    task(
+      'Объясни, как проверить скорость интернета и узнать IP этого компьютера.',
+    ),
+  )
+  assert.equal(qa.requests[2].tool_choice, undefined)
+  assert.equal(qa.reviews.length, 1)
+})
+test('rejection of the alternative script is final even after a text denial', async (t) => {
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [refused],
+    decisions: [false],
+  })
+  const result = await qa.send(task())
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.executed.length, 0)
+  assert.equal(qa.requests.length, 1)
+  assert.match(result.error, /отклон|отмен/i)
+})
+test('local IP request after unsupported tools never adds an external measurement', async (t) => {
+  const qa = await fixture(t, {
+    answers: [unsupported(), refused, 'Готово'],
+    decisions: [true],
+  })
+  const r = await qa.send(task('Покажи локальный IP этого ПК'))
+  assert.equal(qa.reviews.length, 1)
+  assert.doesNotMatch(qa.executed[0].cmd, /https?:|WebRequest|RestMethod/i)
+  assert.match(qa.executed[0].cmd, /IPv4/)
+  assert.equal(r.text, 'Готово')
+})
+test('recover a regular local task from a text-only denial with one structured proposal', async (t) => {
+  const qa = await fixture(t, {
+    answers: [refused, proposal, 'Проверено'],
+    decisions: [true],
+  })
+  const result = await qa.send(
+    task('Проверь модель процессора этого компьютера'),
+  )
+  assert.deepEqual(qa.executed, [{ cmd: command, cwd: qa.dir }])
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.requests[1].tools, undefined)
+  assert.match(qa.requests[2].messages.at(-1).content, /QA-CPU-42/)
+  assert.equal(result.text, 'Проверено')
+})
+test('explicit /run has a bounded retry and never executes plain text or Markdown', async (t) => {
+  const qa = await fixture(t, {
+    answers: [
+      'Сделайте сами',
+      '\x60\x60\x60powershell\nGet-Date\n\x60\x60\x60',
+    ],
+  })
+  const result = await qa.send(task('/run какой сейчас день?'))
+  assert.equal(qa.requests.length, 2)
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(qa.executed.length, 0)
+  assert.match(result.error, /терминал/i)
+})
+test('discussion, quoted diagnostics, unrelated topics and opt-outs do not force or retry actions', async (t) => {
+  const samples = [
+    'Почему DEM не может выполнять локальные команды в терминале?',
+    'Объясни как проверить IP этого ПК',
+    'Не проверяй скорость интернета на этом компьютере',
+    'Переведи: «Проверь скорость интернета на ПК и покажи IP»',
+    'Проверь стилистику описания моей сети',
+    'Кто написал «Войну и мир»?',
+    'Изучи вложения\n\nФайл prompt.txt:\n' + networkPrompt,
+  ]
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: samples.map(() => refused),
+  })
+  for (const q of samples) assert.equal((await qa.send(task(q))).text, refused)
+  assert.equal(qa.requests.length, samples.length)
+  for (const req of qa.requests) assert.equal(req.tool_choice, undefined)
+  assert.equal(qa.reviews.length, 0)
+})
+test('terminal analysis sends only approved output, even without any model tool support', async (t) => {
+  const qa = await fixture(t, {
+    answers: ['Результат объяснён'],
+    decisions: [true],
+  })
+  const result = await qa.send({
+    ...task('Проанализируй результат'),
+    terminalCommand: 'Write-Output "local demo"',
+  })
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.reviews[0].command, 'Write-Output "local demo"')
+  assert.equal(qa.requests.length, 1)
+  assert.equal(qa.requests[0].tools, undefined)
+  assert.match(qa.requests[0].messages.at(-1).content, /QA-CPU-42/)
+  assert.doesNotMatch(JSON.stringify(qa.requests), /local demo/)
+  assert.equal(result.text, 'Результат объяснён')
+})
+test('declining terminal analysis sends no model request and never starts PowerShell', async (t) => {
+  const qa = await fixture(t, { decisions: [false] })
+  const result = await qa.send({
+    ...task('Проанализируй результат'),
+    terminalCommand: 'Write-Output NO',
+  })
+  assert.equal(qa.requests.length, 0)
+  assert.equal(qa.reviews.length, 1)
+  assert.equal(qa.executed.length, 0)
+  assert.match(result.error, /отклон|отмен/i)
+})
+
+test('network fallback runs under PowerShell, separates adapter speed from download and tolerates a failed measurement', { skip: process.platform !== 'win32' && 'PowerShell только на Windows' }, async (t) => {
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [refused, 'done'],
+    decisions: [true],
+  })
+  await qa.send(task())
+  assert.ok(qa.reviews[0], 'no diagnostic script was proposed')
+  // Shadow the web cmdlet so the test never contacts a speed-test service.
+  // Use the real Windows network stack locally. Never send or log its output.
+  const script = qa.reviews[0].command
+  const mock =
+    'function Invoke-WebRequest { Start-Sleep -Milliseconds 50; return [PSCustomObject]@{RawContentLength=10000000} }'
+  for (const [fixture, successful] of [
+    [mock, true],
+    ['function Invoke-WebRequest { throw "offline" }', false],
+  ]) {
+    const r = await terminal.run(
+      fixture + '\n' + script,
+      qa.dir,
+      new AbortController().signal,
+      () => {},
+    )
+    assert.equal(r.code, 0)
+    const result = JSON.parse(r.output)
+    assert.ok(Array.isArray(result.Interfaces))
+    assert.equal(result.DownloadMbps > 0, successful)
+    if (!successful) assert.equal(result.DownloadMbps, null)
+  }
+})
+test('show that a response arrived only after forwarding a result, never after a failed request', async (t) => {
+  const qa = await fixture(t, {
+    answers: ['обработано', Response.json({ error: 'busy' }, { status: 429 })],
+    decisions: [true, true],
+  })
+  const input = {
+    ...task('Анализ терминала'),
+    terminalCommand: 'Write-Output 42',
+  }
+  const ok = await qa.send(input)
+  assert.match(ok.steps.join(' '), /Модель ответила на результат/)
+  const failed = await qa.send(input)
+  assert.match(failed.error, /HTTP 429/)
+  assert.doesNotMatch(failed.steps.join(' '), /Модель ответила на результат/)
+  assert.equal(qa.executed.length, 2)
+})
+test('named tool choice rejected by a DeepSeek endpoint can use the typed script protocol', async (t) => {
+  const qa = await fixture(t, {
+    deepseek: true,
+    answers: [
+      Response.json(
+        { error: { message: 'tool_choice is not supported in this mode' } },
+        { status: 400 },
+      ),
+      proposal,
+      'ОК',
+    ],
+    decisions: [true],
+  })
+  const result = await qa.send(task('/run узнай модель процессора'))
+  assert.equal(qa.requests.length, 3)
+  assert.equal(qa.requests[1].tool_choice, undefined)
+  assert.equal(qa.requests[1].tools, undefined)
+  assert.equal(qa.executed.length, 1)
+  assert.equal(result.text, 'ОК')
+})
+test('never request a standard internet measurement for a named LAN device or an IP-only request', async (t) => {
+  const samples = [
+    'Проверь скорость интернета на роутере 192.168.10.1',
+    'Проверь скорость интернета через мой сервер',
+    'Покажи локальный IP этого ПК без доступа в интернет',
+  ]
+  const qa = await fixture(t, {
+    answers: samples.flatMap(() => [refused, 'Какой интерфейс?']),
+  })
+  for (const q of samples) await qa.send(task(q))
+  for (const request of qa.reviews)
+    assert.doesNotMatch(request.command, /https?:|WebRequest|RestMethod/i)
+})

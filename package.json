@@ -1,0 +1,14 @@
+{
+  "name": "dem",
+  "productName": "DEM",
+  "version": "0.4.1",
+  "description": "Персональная рабочая область с локальными и внешними моделями",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "electron": "45.8.2"
+  }
+}
