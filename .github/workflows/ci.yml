@@ -1,0 +1,33 @@
+# CI: прогон тестов на трёх ОС для PR и push в dev
+name: CI
+
+on:
+  pull_request:
+    branches: [master, dev]
+  push:
+    branches: [dev]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Установка зависимостей
+        run: npm install --no-audit --no-fund
+
+      - name: Тесты
+        # PowerShell-тесты пропускаются сами вне Windows, bash/zsh — на Windows
+        run: npm test

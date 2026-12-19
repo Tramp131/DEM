@@ -3,12 +3,61 @@
   "productName": "DEM",
   "version": "0.4.1",
   "description": "Персональная рабочая область с локальными и внешними моделями",
-  "main": "main.js",
+  "main": "bootstrap.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "bundle": "node scripts/make-bundle.js dist-bundle"
   },
   "devDependencies": {
-    "electron": "45.8.2"
+    "electron": "45.8.2",
+    "electron-builder": "26.0.12"
+  },
+  "repository": "Tramp131/DEM",
+  "author": {
+    "name": "DEM",
+    "email": "dem@localhost"
+  },
+  "homepage": "https://github.com/Tramp131/DEM",
+  "build": {
+    "appId": "personal.dem.desktop",
+    "productName": "DEM",
+    "copyright": "DEM",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "*.js",
+      "*.css",
+      "*.html",
+      "icon.png",
+      "mark.svg",
+      "package.json",
+      "vendor/**",
+      "!test/**",
+      "!scripts/**",
+      "!packaging/**",
+      "!dist/**",
+      "!dist-bundle/**"
+    ],
+    "artifactName": "DEM-${version}-${os}-${arch}.${ext}",
+    "mac": {
+      "category": "public.app-category.productivity",
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "identity": null
+    },
+    "linux": {
+      "category": "Utility",
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "maintainer": "DEM <dem@localhost>",
+      "synopsis": "DEM"
+    }
   }
 }

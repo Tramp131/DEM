@@ -936,3 +936,25 @@ h2 {
     margin-bottom: 3px;
   }
 }
+
+#updater {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 30;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  max-width: 560px;
+  padding: 10px 12px;
+  border: 1px solid var(--accent);
+  border-radius: 12px;
+  background: var(--bg);
+  font-size: 13px;
+}
+#updater[hidden] {
+  display: none;
+}
+#updater input {
+  min-width: 180px;
+}

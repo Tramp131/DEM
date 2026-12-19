@@ -1,6 +1,7 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const bridge = {
   onUpdate: (fn) => ipcRenderer.on('update', (_, data) => fn(data)),
+  onUpdater: (fn) => ipcRenderer.on('updater', (_, data) => fn(data)),
 }
 for (const op of [
   'command',
@@ -24,6 +25,10 @@ for (const op of [
   'approve',
   'stop',
   'chat',
+  'updateState',
+  'updateCheck',
+  'updateToken',
+  'updateRestart',
 ]) {
   bridge[op] = async (arg) => {
     const r = await ipcRenderer.invoke(op, arg)
