@@ -8,6 +8,10 @@ const { spawnSync } = require('node:child_process')
 const { inspect, publish } = require('./release')
 
 // Настоящие git и файлы; GitHub заменён только на внешней границе, сети нет.
+// На Windows git не принимает os.devNull (\\.\nul) как путь к конфигу,
+// поэтому глобальный конфиг подменяем пустым временным файлом.
+const emptyGitConfig = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'dem-gitcfg-')), 'config')
+fs.writeFileSync(emptyGitConfig, '')
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dem-release-'))
   t.after(() => fs.rmSync(root, { recursive: true, force: true }))
@@ -30,7 +34,7 @@ function fixture(t) {
       throw Error('Unexpected mocked GitHub request: ' + args.join(' '))
     }
     const r = spawnSync(bin, args, { cwd, encoding: 'utf8', env: { ...process.env,
-      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: emptyGitConfig,
       GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@localhost',
       GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@localhost' } })
     if (r.error) throw r.error
