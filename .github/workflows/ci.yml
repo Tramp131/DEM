@@ -33,4 +33,4 @@ jobs:
 
       - name: Тесты
         # PowerShell-тесты пропускаются сами вне Windows, bash/zsh — на Windows
-        run: npm test
+        run: npm test -- --test-reporter=spec

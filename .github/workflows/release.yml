@@ -57,7 +57,7 @@ jobs:
         with:
           node-version: 22
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm test
+      - run: npm test -- --test-reporter=spec
 
   # Сборка переносимого Windows x64 установщика (как в AGENTS.md)
   build-windows:
