@@ -233,7 +233,7 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
         'router',
       )
     if (!models.length)
-      throw Error('В этом аккаунте нет доступных моделей для чата.')
+      throw Object.assign(Error('В этом аккаунте нет доступных моделей для чата.'), { catalogEmpty: true })
     return {
       ...p,
       models,
@@ -248,7 +248,16 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
         return await exclusive(id, async () => {
           const p = profile(id)
           if (!p.auth) throw Error('Выберите вход через браузер')
-          return commit(await refreshList(p, key))
+          try {
+            return commit(await refreshList(p, key))
+          } catch (e) {
+            // A first 401 may only mean the access token expired. Preserve
+            // this identity's catalog until the refresh attempt is exhausted.
+            if (p.auth === 'chatgpt' &&
+              (e.status === 403 || (e.status === 401 && attempt > 0) || e.catalogEmpty))
+              commit({ ...p, model: '', models: [], labels: {} })
+            throw e
+          }
         })
       } catch (e) {
         if (!e.expired || attempt) throw e
@@ -262,8 +271,22 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
       throw Error('Неверный тип аккаунта')
     if (!safeStorage.isEncryptionAvailable())
       throw Error('Защищённое хранилище недоступно')
-    const previous =
-      old && kind === 'chatgpt' ? JSON.parse(secret(old)) : undefined
+    let previous, unreadable = false
+    if (old && kind === 'chatgpt') {
+      try {
+        previous = JSON.parse(secret(old))
+        if (
+          typeof previous?.subject !== 'string' || !previous.subject ||
+          typeof previous?.clientId !== 'string' || !previous.clientId
+        ) throw Error('Нет идентификации')
+      } catch {
+        previous = undefined
+        unreadable = true
+      }
+    }
+    const warning = unreadable
+      ? 'Прежнее подключение сохранено отдельно. Отзыв на сервере не подтверждён. Проверьте доступ в настройках ChatGPT и удалите недоступную запись.'
+      : ''
     if (previous && old.planDisabled) previous.planDisabled = true
     const controller = new AbortController()
     return exclusive(id || 'new', async () => {
@@ -280,20 +303,27 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
         let ordinal = 1
         const base = kind === 'chatgpt' ? 'ChatGPT' : 'OpenRouter'
         while (read().some((x) => x.name === base + ' · ' + ordinal)) ordinal++
+        const sameIdentity =
+          kind === 'chatgpt' && previous &&
+          previous.subject === record.subject &&
+          previous.clientId === record.clientId &&
+          !old.signedOut && !old.planDisabled && !record.planDisabled
         const p = {
-          id: id || randomUUID(),
-          name: old?.name || base + ' · ' + ordinal,
+          id: (unreadable ? undefined : id) || randomUUID(),
+          name: (!unreadable && old?.name) || base + ' · ' + ordinal,
           type: kind === 'chatgpt' ? 'responses' : 'openai',
           auth: kind,
           url: routes[kind],
           cipher: encrypt(JSON.stringify(record)),
-          model: old?.model || '',
-          models: [],
+          model: sameIdentity ? old.model : '',
+          models: sameIdentity ? old.models : [],
+          labels: sameIdentity ? old.labels : {},
         }
         if (record.planDisabled) {
           return {
             profiles: forgetTokens(p, record),
             id: p.id,
+            warning,
             error:
               'ChatGPT подтвердил вход без доступа к плану. Подключитесь заново с разрешением на использование плана или выберите API OpenAI.',
           }
@@ -302,9 +332,13 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
         commit(p)
         try {
           const next = await refreshList(p, record.access)
-          return { profiles: commit(next), id: p.id }
+          return { profiles: commit(next), id: p.id, warning }
         } catch (e) {
-          return { profiles: visible(), id: p.id, error: e.message }
+          // A cached catalog is usable only for this confirmed identity and
+          // a temporary failure. Never keep permissions rejected by the service.
+          if (!(e.status >= 500 || e.status === 429 || e.temporary))
+            commit({ ...p, model: '', models: [], labels: {} })
+          return { profiles: visible(), id: p.id, error: e.message, warning }
         }
       } finally {
         pending = null
@@ -316,7 +350,19 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
       const p = profile(id)
       let warning = ''
       if (p.auth === 'chatgpt' && !p.signedOut) {
-        const record = JSON.parse(secret(p))
+        let record
+        try {
+          record = JSON.parse(secret(p))
+          if (typeof record?.subject !== 'string' || !record.subject ||
+              typeof record?.clientId !== 'string' || !record.clientId)
+            throw Error('Нет идентификации')
+        } catch {
+          // The removal confirmation still authorizes a local deletion when
+          // OS storage cannot decrypt the credential. Revocation is unknown.
+          write(read().filter((x) => x.id !== id))
+          return { profiles: visible(), warning:
+            'Сеанс удалён на этом ПК. Отзыв на сервере не подтверждён. Проверьте доступ в настройках ChatGPT.' }
+        }
         if (!(await oauth.revoke(record)))
           warning =
             'Сеанс удалён на этом ПК. Отзыв на сервере не подтверждён. Проверьте доступ в настройках ChatGPT.'

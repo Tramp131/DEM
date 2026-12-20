@@ -1,17 +1,24 @@
 {
   "name": "dem",
   "productName": "DEM",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "description": "Персональная рабочая область с локальными и внешними моделями",
   "main": "bootstrap.js",
   "scripts": {
     "start": "electron .",
     "test": "node --test",
+    "vendor:office": "node scripts/build-office.js",
     "bundle": "node scripts/make-bundle.js dist-bundle"
   },
   "devDependencies": {
+    "@xmldom/xmldom": "0.9.12",
     "electron": "45.8.2",
-    "electron-builder": "26.0.12"
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "fflate": "0.8.4",
+    "pe-library": "2.0.3",
+    "pptxgenjs": "4.0.1",
+    "resedit": "3.1.1"
   },
   "repository": "Tramp131/DEM",
   "author": {
@@ -60,5 +67,13 @@
       "synopsis": "DEM"
     },
     "afterPack": "scripts/adhoc-sign.js"
+  },
+  "overrides": {
+    "tar@7": "8.1.10",
+    "semver@7": "7.8.6",
+    "minimatch@>=9 <11": "11.0.19",
+    "pptxgenjs": {
+      "image-size": "2.4.0"
+    }
   }
 }

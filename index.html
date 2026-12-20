@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <title>DEM</title>
     <link rel="stylesheet" href="style.css" />
@@ -15,12 +15,14 @@
     <script defer src="vendor/purify.js"></script>
     <script defer src="roles.js"></script>
     <script defer src="connections.js"></script>
+    <link rel="stylesheet" href="studio.css" />
+    <script defer src="studio-ui.js"></script>
     <script defer src="ui.js"></script>
     <script defer src="updater-ui.js"></script>
   </head>
   <body>
     <aside id="side">
-      <div class="brand" title="DEM 0.4.2">
+      <div class="brand" title="DEM 0.4.3">
         <img src="mark.svg" alt="" /> DEM
         <button
           data-icon="panel-left"
@@ -88,6 +90,7 @@
         >
           Терминал
         </button>
+        <button id="studio" title="Изображения и презентации PowerPoint">Студия</button>
         <button data-icon="panel-right" id="workspace">Проект</button>
       </header>
       <section id="scroll">
@@ -112,7 +115,7 @@
             <button
               id="attach"
               data-icon="paperclip"
-              title="Прикрепить текстовые файлы"
+              title="Прикрепить текст, PNG, JPEG, WebP или PPTX"
             ></button>
             <button
               id="agent"

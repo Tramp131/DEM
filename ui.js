@@ -22,18 +22,31 @@ let state = {
   },
   profiles = [],
   pending = [],
+  importing = false,
   busy = false,
   project = '',
   folder = '',
   enabled = false,
   stream,
+  activeSend,
   verified = '',
   toastTimer
 const server = () => profiles.find((x) => x.id === state.server)
 const current = () => state.chats.find((x) => x.id === state.current)
 const activeRole = () =>
   demRoles.resolve(state, current()?.roleId ?? state.draftRoleId)
-const persist = () => dem.persist(state)
+// Send message bodies only for changed chats. Keep failed writes dirty for retry.
+const dirtyMessages = new Map()
+async function persist(changed = []) {
+  for (const chat of changed) dirtyMessages.set(chat.id, Symbol())
+  const sent = new Map(dirtyMessages)
+  const chats = state.chats.map(({ messages, ...meta }) =>
+    sent.has(meta.id) ? { ...meta, messages } : meta,
+  )
+  await dem.persist({ ...state, chats })
+  for (const [id, revision] of sent)
+    if (dirtyMessages.get(id) === revision) dirtyMessages.delete(id)
+}
 const route = (p) =>
   [
     p.type,
@@ -117,6 +130,10 @@ function field(id, label, value = '', placeholder = '', type = 'text') {
   )
 }
 function locked() {
+  if (importing) {
+    notify('Дождитесь загрузки вложения')
+    return true
+  }
   if (busy || running || submitting)
     notify('Сначала остановите текущую операцию')
   return busy || running || submitting
@@ -348,7 +365,7 @@ function historyList() {
       .map(
         (c) =>
           '<div class="item ' +
-          (c === current() ? 'on' : '') +
+          (c.id === state.current ? 'on' : '') +
           '"><button>' +
           esc(c.title) +
           '</button><button title="Действия">' +
@@ -379,23 +396,28 @@ function historyList() {
         persist()
       })
       click('#delete', () => {
-        if (confirm('Удалить этот чат и вложения из истории DEM?')) {
-          state.chats = state.chats.filter((x) => x !== chat)
-          dialog.close()
-          if (state.current === chat.id) switchChat()
-          else {
-            historyList()
-            persist()
-          }
+        if (!confirm('Удалить этот чат и вложения из истории DEM?')) return
+        const selected = state.current === chat.id
+        if (selected && !canSwitchChat()) return
+        state.chats = state.chats.filter((x) => x !== chat)
+        dirtyMessages.delete(chat.id)
+        dialog.close()
+        if (selected) activateChat()
+        else {
+          historyList()
+          persist()
         }
       })
     }
   })
 }
+function canSwitchChat() {
+  return !locked() && (!(input.value.trim() || pending.length) || confirm('Очистить черновик?'))
+}
 function switchChat(chat) {
-  if (locked()) return
-  if ((input.value.trim() || pending.length) && !confirm('Очистить черновик?'))
-    return
+  if (canSwitchChat()) activateChat(chat)
+}
+function activateChat(chat) {
   closeRolePicker()
   state.current = chat?.id
   if (!chat) state.draftRoleId = demRoles.defaultId
@@ -415,30 +437,83 @@ function resize() {
   input.style.height = 'auto'
   input.style.height = Math.min(185, input.scrollHeight) + 'px'
 }
+function studioButton(item, host) {
+  const button = document.createElement('button')
+  button.className = 'media-link'
+  button.textContent = item.name
+  button.title = 'Открыть в студии'
+  button.onclick = () => { if (!locked()) return window.demStudio.open([item]) }
+  host.append(button)
+}
 function attachments() {
-  $('#files').innerHTML = pending
-    .map(
-      (f) =>
-        '<button>' + icon('file-text') + esc(f.name) + icon('x') + '</button>',
-    )
-    .join('')
-  $$('#files button').forEach(
-    (b, i) =>
-      (b.onclick = () => {
-        pending.splice(i, 1)
-        attachments()
-      }),
-  )
+  const host = $('#files')
+  host.replaceChildren()
+  pending.forEach((f, i) => {
+    const row = document.createElement('span')
+    if (f.kind) studioButton(f, row)
+    const remove = document.createElement('button')
+    remove.innerHTML = (f.kind ? '' : icon('file-text') + esc(f.name)) + icon('x')
+    remove.title = 'Убрать вложение ' + f.name
+    remove.onclick = () => {
+      pending.splice(i, 1)
+      attachments()
+    }
+    row.append(remove)
+    host.append(row)
+  })
 }
 function add(files) {
   if (
     files.concat(pending).length > 8 ||
-    files.concat(pending).reduce((s, f) => s + f.text.length, 0) > 250000
-  )
-    throw Error('До 8 файлов и 250 000 символов за сообщение')
+    files.concat(pending).reduce((s, f) => s + (f.text?.length || 0), 0) > 250000
+  ) throw Error('До 8 файлов и 250 000 символов за сообщение')
   pending.push(...files)
   attachments()
   input.focus()
+}
+window.demStudioAttach = item => {
+  if (locked()) return false
+  if (!pending.some(x => x.id === item.id)) add([item])
+  return true
+}
+async function attachFiles(read) {
+  if (locked()) return
+  const draft = pending
+  importing = true
+  $('#send').disabled = true
+  $('#attach').disabled = true
+  try {
+    const files = await read()
+    if (pending === draft) add(files)
+  } finally {
+    importing = false
+    $('#send').disabled = false
+    $('#attach').disabled = false
+  }
+}
+function importMedia(event) {
+  const transfer = event.dataTransfer || event.clipboardData
+  if (!transfer?.files?.length) return
+  const files = Array.from(transfer.files)
+  if (event.type === 'paste' && !files.some(f => /^image\//.test(f.type) || /\.pptx$/i.test(f.name))) return
+  event.preventDefault()
+  if (dialog.open || locked()) return
+  const inStudio = $('#dem-studio-dialog')?.open
+  if (files.length + (inStudio ? 0 : pending.length) > 8) return notify('Выберите до 8 файлов')
+  let total = 0
+  for (const f of files) {
+    if (!/\.(?:png|jpe?g|webp|pptx)$/i.test(f.name || 'image.png'))
+      return notify('Поддерживаются PNG, JPEG, WebP и PPTX')
+    total += f.size
+    if (f.size > (/\.pptx$/i.test(f.name) ? 32 : 16) * 1024 * 1024 || total > 64 * 1024 * 1024)
+      return notify('Лимит на изображение 16 МБ, на PPTX 32 МБ, на все вложения 64 МБ')
+  }
+  const read = () => Promise.all(files.map(async f => ({
+    name: f.name || 'image.png', data: new Uint8Array(await f.arrayBuffer()),
+  })))
+  if (inStudio) return read().then(bytes => window.demStudio.importFiles(bytes)).catch(e => notify(e.message))
+  return attachFiles(async () => dem.studio({ action: 'import', files: await read() }))
+    .catch(e => notify(e.message))
 }
 async function chooseFolder() {
   if (locked()) return
@@ -448,13 +523,23 @@ async function chooseFolder() {
   project = r.root
   enabled = false
   $('#project').hidden = false
-  tree('', r.items)
+  await tree('', 0, r)
   update()
 }
-async function tree(rel, items) {
+let treeRequest = 0, folderOffset = 0
+async function tree(rel, offset = 0, page) {
   if (!project) return
-  items = [...(items || (await dem.list(rel)))]
+  const request = ++treeRequest
+  const result = page || (await dem.list({ rel, offset }))
+  if (request !== treeRequest) return
+  if (offset && !result.items.length) return tree(rel)
   folder = rel
+  folderOffset = offset
+  const items = [...result.items]
+  if (offset)
+    items.unshift({ name: 'Предыдущая страница', offset: Math.max(0, offset - 400) })
+  if (result.nextOffset != null)
+    items.push({ name: 'Следующая страница', offset: result.nextOffset })
   $('#crumb').textContent = rel || project
   $('#crumb').title = project
   if (rel)
@@ -468,7 +553,7 @@ async function tree(rel, items) {
       .map(
         (x) =>
           '<button>' +
-          icon(x.dir ? 'folder' : 'file-text') +
+          icon(x.offset != null ? 'chevron-right' : x.dir ? 'folder' : 'file-text') +
           '<span>' +
           esc(x.name) +
           '</span></button>',
@@ -478,8 +563,10 @@ async function tree(rel, items) {
     (b, i) =>
       (b.onclick = async () => {
         const x = items[i]
+        if (x.offset != null) return tree(rel, x.offset)
         if (x.dir) return tree(x.path)
         const text = await dem.view(x.path)
+        if (text?.kind) return window.demStudio.open([text])
         popup(
           x.path,
           '<pre>' + esc(text) + '</pre>' + end('Прикрепить к сообщению'),
@@ -566,8 +653,9 @@ function message(m) {
     if (m.files?.length)
       el.innerHTML =
         '<div class="tags">' +
-        m.files.map((f) => '<span>' + esc(f.name) + '</span>').join('') +
+        m.files.filter(f => !f.kind).map((f) => '<span>' + esc(f.name) + '</span>').join('') +
         '</div>'
+    for (const f of m.files || []) if (f.kind) studioButton(f, el)
     el.append(document.createTextNode(m.text))
   } else {
     el.innerHTML =
@@ -589,6 +677,7 @@ function message(m) {
     el.querySelector('.actions button:last-child').onclick = () =>
       dem.export({ name: 'DEM.md', text: m.text })
   }
+  if (m.artifact) studioButton(m.artifact, el)
   $('#messages').append(el)
   return el
 }
@@ -602,14 +691,21 @@ function render() {
   current()?.messages.forEach(message)
   bottom()
 }
-function repaint() {
+function repaint(final = false) {
   if (!stream) return
   const { m, el, status } = stream,
     s = $('#scroll'),
     follow = s.scrollHeight - s.scrollTop - s.clientHeight < 110
   el.querySelector('.steps').textContent = m.steps.join('\n')
   el.querySelector('.status').textContent = status
-  markdown(el.querySelector('.markdown'), m.text)
+  const body = el.querySelector('.markdown')
+  body.classList.toggle('streaming', !final)
+  if (final) markdown(body, m.text)
+  else if (m.text.length > stream.rendered) {
+    // Append text nodes only. Parse and sanitize the full Markdown once at the end.
+    body.append(document.createTextNode(m.text.slice(stream.rendered)))
+    stream.rendered = m.text.length
+  }
   if (follow) bottom()
 }
 function review(data) {
@@ -645,7 +741,20 @@ function review(data) {
   click('#ok', () => answer(true))
   $('#no').focus()
 }
+async function prepareClose(id) {
+  // Main has already stopped any active job. Wait for its IPC result so that
+  // the last visible text is saved before the history checkpoint is written.
+  if (stream) stream.cancelled = true
+  try {
+    await activeSend?.catch(() => {}) // A failed write is retried below.
+    await persist()
+  } catch (error) {
+    return dem.closeReady({ id, error: error.message })
+  }
+  return dem.closeReady({ id })
+}
 dem.onUpdate((d) => {
+  if (d.prepareClose) return prepareClose(d.prepareClose)
   if (d.terminal) return terminalEvent(d.terminal)
   if (!stream) return
   if (d.review) return review(d.review)
@@ -666,13 +775,52 @@ dem.onUpdate((d) => {
 })
 function serialize(m) {
   const extra = (m.files || [])
-    .map((f) => '\n\nФайл ' + f.name + ':\n' + f.text)
+    .map((f) => '\n\nФайл ' + f.name + (f.kind ? '' : ':\n' + f.text))
     .join('')
   return { role: m.role, content: m.text + extra }
 }
-async function send(fromTerminal = false) {
+function studioIntent(text, files) {
+  const deck = files.some(f => f.kind === 'pptx')
+  const photo = files.some(f => f.kind === 'image')
+  const command = /^\/(pptx|image|vision|edit)(?:\s+|$)/i.exec(text)
+  const task = command ? text.slice(command[0].length).trim() : text
+  let mode = { pptx: 'deck', image: 'image', vision: 'vision', edit: deck ? 'deck' : 'transform' }[command?.[1].toLowerCase()]
+  if (!mode) {
+    if (deck || /^(?:(?:пожалуйста|можешь)[, ]+)?(?:созда[йт]|сдела[йт]|подготов|собер|сгенерир|состав|напиши|create|make|build).{0,80}(?:презентаци|слайд|pptx|presentation|slides?\b)/iu.test(text))
+      mode = 'deck'
+    else if (/^(?:нарисуй|draw\b|(?:сделай|создай|сгенерируй|generate|create).{0,40}(?:картинк|иллюстраци|изображени|фотографи|image\b|picture\b))/iu.test(text))
+      mode = 'image'
+    else if (photo) {
+      if (/обреж|обрез|поверн|переверн|отрази|уменьш|увелич|масштаб|размер|конвертир|преобразуй в|сохрани в|crop|resize|rotate|convert|flip/iu.test(text))
+        mode = 'transform'
+      else if (/замен|измени|перерису|убери|удали|дорису|добавь|разукрась|сделай|replace|remove|redraw|add\b|edit\b/iu.test(text))
+        mode = 'image'
+      else mode = 'vision'
+    }
+  }
+  if (!mode) return null
+  const attachments = files.filter(f => !f.kind)
+  if (attachments.length && mode !== 'deck') throw Error('Для этой операции уберите текстовые файлы')
+  const prompt = (task || (command ? '' : 'Опиши содержимое')) +
+    attachments.map(f => '\n\nМатериал для слайдов\n' + f.text).join('')
+  if (!prompt.trim()) throw Error('После команды добавьте задание')
+  const illustrate = mode === 'deck' && !photo &&
+    /(?:нарису|сгенерир|создай|добавь|с\s|generate|with\s).{0,55}(?:иллюстраци|картинк|изображени|illustrations?|pictures?|images?)|проиллюстриру/iu.test(task) &&
+    !/(?:без|не\s+(?:нужны|добавляй|генерируй|создавай|рисуй)|without|no)\s+(?:иллюстраци|картин|изображени|illustration|picture|image)/iu.test(task)
+  return { mode, prompt, illustrate, ids: files.filter(f => f.kind).map(f => f.id) }
+}
+function stopMessage() {
+  if (stream) stream.cancelled = true
+  return dem.stop()
+}
+function send(fromTerminal = false) {
+  if (importing) return
   if (fromTerminal && locked()) return
-  if (busy) return dem.stop()
+  if (busy) return stopMessage()
+  activeSend = submitMessage(fromTerminal)
+  return activeSend
+}
+async function submitMessage(fromTerminal) {
   if (running || submitting) return notify('Дождитесь завершения команды')
   const p = server()
   if (!p) return settings()
@@ -685,9 +833,12 @@ async function send(fromTerminal = false) {
     ? 'Проанализируй результат команды из терминала и объясни возможные ошибки.'
     : input.value.trim()
   if (!text && !pending.length) return
+  let intent
+  try { if (!fromTerminal) intent = studioIntent(text, pending) }
+  catch (e) { return notify(e.message) }
   let c = current()
   if (
-    c &&
+    !intent && c &&
     c.route !== route(p) &&
     !confirm(
       'Сменилось подключение. Отправить историю и вложения этого чата в «' +
@@ -705,7 +856,7 @@ async function send(fromTerminal = false) {
     role: 'user',
     text: text || 'Изучи вложения',
     files: fromTerminal ? [] : pending,
-    ...(fromTerminal ? { localOnly: true } : {}),
+    ...(fromTerminal || intent ? { localOnly: true } : {}),
   }
   closeRolePicker()
   const role = activeRole()
@@ -718,7 +869,7 @@ async function send(fromTerminal = false) {
     }
   state.chats = [c, ...state.chats.filter((x) => x !== c)]
   state.current = c.id
-  c.route = route(p)
+  if (!intent || !c.route) c.route = route(p)
   c.messages.push(u)
   const history = c.messages
     // Keep unsent messages and attachments from previous versions private.
@@ -732,6 +883,13 @@ async function send(fromTerminal = false) {
     text: '',
     steps: [],
   }
+  if (intent) {
+    m.localOnly = true
+    const specialist = intent.mode === 'image' ? state.studio?.generate :
+      intent.mode === 'vision' ? state.studio?.vision : null
+    if (specialist?.profile)
+      m.model = modelName(profiles.find(x => x.id === specialist.profile), specialist.model)
+  }
   c.messages.push(m)
   if (!fromTerminal) {
     pending = []
@@ -742,11 +900,24 @@ async function send(fromTerminal = false) {
   update()
   message(u)
   const el = message(m)
-  stream = { m, el, status: 'Ожидание ответа…' }
+  stream = { m, el, rendered: 0, status: 'Ожидание ответа…' }
   repaint()
   bottom()
   try {
-    await persist()
+    await persist([c])
+    if (stream.cancelled) throw Error('Остановлено')
+    if (intent) {
+      const result = await dem.studio({
+        action: 'chat', ...intent, profile: p.id, model: state.model,
+        vision: state.studio?.vision, generate: state.studio?.generate,
+      })
+      m.text = result.text
+      if (result.item) {
+        m.artifact = result.item
+        studioButton(m.artifact, el)
+      }
+      return
+    }
     const result = await dem.chat({
       id: p.id,
       model: state.model,
@@ -773,14 +944,14 @@ async function send(fromTerminal = false) {
   } finally {
     clearTimeout(stream.timer)
     stream.status = ''
-    repaint()
+    repaint(true)
     stream = null
     el.querySelector('.error').textContent = m.error || ''
     el.querySelector('.actions').hidden = !m.text
     busy = false
     update()
-    if (enabled) tree(folder)
-    await persist()
+    if (enabled) tree(folder, folderOffset)
+    await persist([c])
   }
 }
 const panel = $('#terminal'),
@@ -861,7 +1032,7 @@ async function submitCommand() {
   $('#runCommand').disabled = true
   try {
     terminalPath(await dem.command(line.value))
-    if (project) tree(folder)
+    if (project) tree(folder, folderOffset)
   } finally {
     submitting = false
     $('#runAndAnalyze').disabled = running
@@ -923,7 +1094,7 @@ async function boot() {
   vendors = data.presets
   if (data.state) {
     state = structuredClone(data.state)
-    if (demRoles.migrate(state)) persist()
+    if (demRoles.migrate(state)) await persist(state.chats)
   }
   await syncProfiles(data.profiles)
   click('#new', () => switchChat())
@@ -949,10 +1120,19 @@ async function boot() {
   setupRolePicker()
   click('#workspace', () => ($('#project').hidden = !$('#project').hidden))
   click('#closePanel', () => ($('#project').hidden = true))
-  click('#refresh', () => tree(folder))
+  click('#refresh', () => tree(folder, folderOffset))
   click('#choose', chooseFolder)
   click('#mode', toggleMode)
-  click('#attach', async () => add(await dem.pick()))
+  click('#attach', () => attachFiles(() => dem.pick()))
+  if (typeof dem.studio === 'function') window.demStudio.init()
+  click('#studio', () => {
+    if (!locked()) return window.demStudio.open(pending.filter(f => f.kind))
+  })
+  document.addEventListener('dragover', e => {
+    if (e.dataTransfer?.types.includes('Files')) e.preventDefault()
+  })
+  document.addEventListener('drop', importMedia)
+  document.addEventListener('paste', importMedia)
   click('#send', () => send())
   click('#export', () => {
     const c = current()
@@ -985,7 +1165,7 @@ async function boot() {
     }
   }
   document.addEventListener('keydown', (e) => {
-    if (dialog.open) return
+    if (dialog.open || $('#dem-studio-dialog')?.open) return
     if (e.key === 'Escape' && closeRolePicker(true)) {
       e.preventDefault()
       return
@@ -995,12 +1175,12 @@ async function boot() {
       terminalOpen(panel.hidden, true)
       return
     }
-    if (e.key === 'Escape' && busy) dem.stop()
+    if (e.key === 'Escape' && busy) stopMessage()
     if (e.ctrlKey && e.code === 'KeyN') {
       e.preventDefault()
       switchChat()
     }
-    if (e.ctrlKey && e.code === 'K') {
+    if (e.ctrlKey && e.code === 'KeyK') {
       e.preventDefault()
       chooseModel()
     }

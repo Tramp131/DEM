@@ -19,6 +19,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Node 22
         uses: actions/setup-node@v4
@@ -26,7 +29,7 @@ jobs:
           node-version: 22
 
       - name: Установка зависимостей
-        run: npm install --no-audit --no-fund
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Тесты
         # PowerShell-тесты пропускаются сами вне Windows, bash/zsh — на Windows

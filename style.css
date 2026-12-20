@@ -502,6 +502,10 @@ h1 {
 .markdown {
   overflow: auto;
 }
+.markdown.streaming {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .markdown p {
   margin: 12px 0;
 }
@@ -957,4 +961,25 @@ h2 {
 }
 #updater input {
   min-width: 180px;
+}
+
+#files > span {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 2px;
+}
+.msg .media-link, #files .media-link {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  padding: 6px 9px;
+}
+.msg .media-link {
+  margin: 5px 0;
+  background: var(--hover);
 }

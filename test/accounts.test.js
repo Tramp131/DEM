@@ -397,3 +397,169 @@ test('temporary errors retain refresh token, rejected refresh removes it', async
   assert.equal(accounts.visible()[0].signedOut, true)
   assert.equal(JSON.parse(credential(saved()[0].cipher)).refresh, undefined)
 })
+
+
+test('unreadable ChatGPT profiles can be removed locally with a revocation warning', async (t) => {
+  const revoke = t.mock.method(oauth, 'revoke', async () => assert.fail('unknown credential'))
+  const ciphers = [
+    'broken',
+    Buffer.from('mock-storage:{').toString('base64'),
+    Buffer.from('mock-storage:{}').toString('base64'),
+  ]
+  for (const cipher of ciphers) {
+    for (const signOut of [false, true]) {
+      const { accounts } = fixture([
+        { id: 'broken', auth: 'chatgpt', cipher, models: ['old'] },
+      ])
+      const result = await accounts.remove({ id: 'broken', signOut })
+      assert.deepEqual(result.profiles, [])
+      assert.match(result.warning, /Отзыв на сервере не подтверждён/)
+    }
+  }
+  assert.equal(revoke.mock.callCount(), 0)
+})
+
+test('reauthorizing an unreadable ChatGPT profile creates a separate connection', async (t) => {
+  const { accounts, saved } = fixture([{ id: 'broken', auth: 'chatgpt', cipher: 'broken', models: ['old'] }])
+  const begin = t.mock.method(oauth, 'begin', async () => ({ ...fakeSession }))
+  fetchFixture(t, () => chatgptModels(['new', 'New']))
+  const result = await accounts.login({ id: 'broken', kind: 'chatgpt' })
+  assert.notEqual(result.id, 'broken')
+  assert.equal(saved().length, 2)
+  assert.match(result.warning, /Отзыв на сервере не подтверждён/)
+  assert.equal(begin.mock.calls[0].arguments[0].previous, undefined)
+})
+
+test('same ChatGPT identity retains the selected catalog on temporary discovery failure', async (t) => {
+  const { accounts, saved, credential } = fixture()
+  let record = { ...fakeSession }
+  t.mock.method(oauth, 'begin', async () => record)
+  let unavailable = false
+  fetchFixture(t, () => unavailable ? new Response(null, { status: 503 }) : chatgptModels(['selected', 'Selected']))
+  const { id } = await accounts.login({ kind: 'chatgpt' })
+  unavailable = true
+  record = { ...fakeSession, access: 'rotated' }
+  const result = await accounts.login({ kind: 'chatgpt', id })
+  assert.match(result.error, /503/)
+  assert.equal(result.profiles[0].model, 'selected')
+  assert.deepEqual(result.profiles[0].models, ['selected'])
+  assert.deepEqual(result.profiles[0].labels, { selected: 'Selected' })
+  assert.equal(JSON.parse(credential(saved()[0].cipher)).access, 'rotated')
+})
+
+test('reauthorization never transfers cached model rights to another or revoked identity', async (t) => {
+  const { accounts } = fixture()
+  let record = { ...fakeSession }
+  t.mock.method(oauth, 'begin', async () => record)
+  let status = 200
+  fetchFixture(t, () => status === 200 ? chatgptModels(['selected', 'Selected']) : new Response(null, { status }))
+  const { id } = await accounts.login({ kind: 'chatgpt' })
+  for (const next of [
+    { ...fakeSession, subject: 'different' },
+    { ...fakeSession, clientId: 'different' },
+  ]) {
+    status = 503
+    record = next
+    const result = await accounts.login({ kind: 'chatgpt', id })
+    assert.deepEqual(result.profiles[0].models, [])
+    assert.equal(result.profiles[0].model, '')
+  }
+  status = 200
+  record = { ...fakeSession }
+  await accounts.login({ kind: 'chatgpt', id })
+  status = 403
+  const result = await accounts.login({ kind: 'chatgpt', id })
+  assert.deepEqual(result.profiles[0].models, [])
+  assert.equal(result.profiles[0].model, '')
+})
+
+test('OpenRouter reauthorization does not reuse an unverified identity catalog', async (t) => {
+  const { accounts } = fixture()
+  t.mock.method(oauth, 'begin', async () => ({ access: 'router-key' }))
+  let unavailable = false
+  fetchFixture(t, () => unavailable ? new Response(null, { status: 503 }) : Response.json({ data: [{ id: 'openai/gpt-test' }] }))
+  const { id } = await accounts.login({ kind: 'router' })
+  unavailable = true
+  const result = await accounts.login({ kind: 'router', id })
+  assert.deepEqual(result.profiles[0].models, [])
+  assert.equal(result.profiles[0].model, '')
+})
+
+
+test('ChatGPT catalog refresh clears cached permissions after a forbidden or empty catalog', async (t) => {
+  const { accounts } = fixture()
+  t.mock.method(oauth, 'begin', async () => ({ ...fakeSession }))
+  let status = 200
+  fetchFixture(t, () => status === 200 ? chatgptModels(['selected', 'Selected']) :
+    status === 204 ? chatgptModels() : new Response(null, { status }))
+  const { id } = await accounts.login({ kind: 'chatgpt' })
+  for (const denied of [403, 204]) {
+    status = 200
+    await accounts.reload(id)
+    status = denied
+    await assert.rejects(accounts.reload(id))
+    assert.deepEqual(accounts.visible()[0].models, [])
+    assert.equal(accounts.visible()[0].model, '')
+  }
+})
+
+for (const phase of ['headers', 'body']) {
+  test('same ChatGPT identity keeps its catalog when discovery times out during ' + phase, async (t) => {
+    const { accounts } = fixture()
+    t.mock.method(oauth, 'begin', async () => ({ ...fakeSession }))
+    let timedOut = false
+    const controller = new AbortController()
+    fetchFixture(t, () => {
+      if (!timedOut) return chatgptModels(['selected', 'Selected'])
+      const fail = () => {
+        controller.abort(new DOMException('catalog timed out', 'TimeoutError'))
+        throw controller.signal.reason
+      }
+      if (phase === 'headers') return fail()
+      const response = chatgptModels(['unused', 'Unused'])
+      t.mock.method(response, 'json', async () => fail())
+      return response
+    })
+    const { id } = await accounts.login({ kind: 'chatgpt' })
+    t.mock.method(AbortSignal, 'timeout', () => controller.signal)
+    timedOut = true
+    const result = await accounts.login({ kind: 'chatgpt', id })
+    assert.ok(result.error)
+    assert.equal(result.profiles[0].model, 'selected')
+    assert.deepEqual(result.profiles[0].models, ['selected'])
+    assert.deepEqual(result.profiles[0].labels, { selected: 'Selected' })
+  })
+}
+test('catalog refresh retains cached models after token renewal followed by a temporary failure', async (t) => {
+  const { accounts } = fixture()
+  t.mock.method(oauth, 'begin', async () => ({ ...fakeSession }))
+  t.mock.method(oauth, 'renew', async () => ({ ...fakeSession, access: 'renewed' }))
+  let statuses = [200]
+  fetchFixture(t, () => {
+    const status = statuses.shift()
+    return status === 200 ? chatgptModels(['selected', 'Selected']) : new Response(null, { status })
+  })
+  const { id } = await accounts.login({ kind: 'chatgpt' })
+  statuses = [401, 503]
+  await assert.rejects(accounts.reload(id), /503/)
+  assert.deepEqual(accounts.visible()[0].models, ['selected'])
+  assert.equal(accounts.visible()[0].model, 'selected')
+  statuses = [401, 401]
+  await assert.rejects(accounts.reload(id), /401/)
+  assert.deepEqual(accounts.visible()[0].models, [])
+})
+
+test('same ChatGPT identity keeps its catalog if the successful response body disconnects', async (t) => {
+  const { accounts } = fixture()
+  t.mock.method(oauth, 'begin', async () => ({ ...fakeSession }))
+  let disconnected = false
+  fetchFixture(t, () => disconnected
+    ? new Response(new ReadableStream({ start(controller) { controller.error(new TypeError('terminated')) } }))
+    : chatgptModels(['selected', 'Selected']))
+  const { id } = await accounts.login({ kind: 'chatgpt' })
+  disconnected = true
+  const result = await accounts.login({ kind: 'chatgpt', id })
+  assert.ok(result.error)
+  assert.deepEqual(result.profiles[0].models, ['selected'])
+  assert.equal(result.profiles[0].model, 'selected')
+})

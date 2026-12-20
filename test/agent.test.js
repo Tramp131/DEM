@@ -18,7 +18,7 @@ const call = (name, args = {}) => ({ function: { name, arguments: args } })
 // transport and the final OS process. No real user profile, keys or commands.
 async function fixture(
   t,
-  { decisions = [], answers = [], deepseek = false } = {},
+  { decisions = [], answers = [], deepseek = false, chatgpt = false, ownsLock = false } = {},
 ) {
   const dir = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'dem-agent-')),
@@ -67,6 +67,7 @@ async function fixture(
     isDestroyed() {
       return false
     }
+    setEnabled() {}
     show() {}
     destroy() {
       this.emit('closed')
@@ -74,7 +75,9 @@ async function fixture(
   }
   const electron = {
     app: Object.assign(new EventEmitter(), {
-      requestSingleInstanceLock: () => true,
+      hasSingleInstanceLock: () => ownsLock,
+      requestSingleInstanceLock: () => !ownsLock,
+      quit() {},
       whenReady: async () => {},
       getPath: () => dir,
       setName() {},
@@ -132,6 +135,17 @@ async function fixture(
     filename: file,
   })((id) => {
     if (id === 'electron') return electron
+    if (id === './accounts' && chatgpt)
+      return {
+        createAccounts: () => ({
+          active: async () => ({
+            id: 'test', auth: 'chatgpt', key: 'stub', type: 'responses',
+            url: 'https://api.openai.com/v1', models: ['test-model'],
+          }),
+          visible: () => [],
+          cancel() {},
+        }),
+      }
     if (id === './terminal')
       return {
         ...terminal,
@@ -164,7 +178,7 @@ async function fixture(
       folder: '',
       ...extra,
     })
-  return { dir, requests, reviews, executed, send, invoke }
+  return { dir, requests, reviews, executed, send, invoke, win: windows[0], app: electron.app }
 }
 
 test('DeepSeek gets the approved script result in one step, without project or hardware presets', async (t) => {
@@ -677,4 +691,104 @@ test('never request a standard internet measurement for a named LAN device or an
   for (const q of samples) await qa.send(task(q))
   for (const request of qa.reviews)
     assert.doesNotMatch(request.command, /https?:|WebRequest|RestMethod/i)
+})
+
+function events(...items) {
+  return new Response(items.map(item => 'data: ' + JSON.stringify(item) + '\n\n').join(''))
+}
+test('a failed stream with visible text cannot be concatenated with a retry', async (t) => {
+  const qa = await fixture(t, { chatgpt: true, answers: [
+    events({ type: 'response.output_text.delta', delta: 'Начало ' },
+      { type: 'response.failed', response: { error: { status: 401 } } }),
+    events({ type: 'response.output_text.delta', delta: 'Начало и конец.' }, { type: 'response.completed' }),
+  ] })
+  const result = await qa.send({ history: [{ role: 'user', content: 'Привет' }] })
+  assert.equal(qa.requests.length, 1)
+  assert.equal(result.done, false)
+  assert.match(result.error, /401/)
+  assert.equal(result.text, 'Начало ')
+})
+test('authorization failure before the first text still permits one retry', async (t) => {
+  const qa = await fixture(t, { chatgpt: true, answers: [
+    new Response('{}', { status: 401 }),
+    events({ type: 'response.output_text.delta', delta: 'OK' }, { type: 'response.completed' }),
+  ] })
+  const result = await qa.send({ history: [{ role: 'user', content: 'Привет' }] })
+  assert.equal(qa.requests.length, 2)
+  assert.equal(result.text, 'OK')
+  assert.ok(result.done)
+})
+test('a provider refusal ends a local request without a diagnostic fallback', async (t) => {
+  const qa = await fixture(t, { chatgpt: true, answers: [
+    events({ type: 'response.refusal.delta', delta: 'Не могу выполнить проверку.' }, { type: 'response.completed' }),
+  ] })
+  const result = await qa.send({ history: [{ role: 'user', content: 'Покажи локальный IP этого ПК' }] })
+  assert.equal(qa.requests.length, 1)
+  assert.equal(qa.reviews.length, 0)
+  assert.equal(result.text, 'Не могу выполнить проверку.')
+})
+test('directory IPC returns the next page and carries its offset', async (t) => {
+  const qa = await fixture(t)
+  const root = path.join(qa.dir, 'project')
+  for (let i = 0; i < 401; i++) fs.writeFileSync(path.join(root, String(i).padStart(3, '0') + '.txt'), '')
+  const first = await qa.invoke('folder')
+  assert.equal(first.nextOffset, 400)
+  const last = await qa.invoke('list', { rel: '', offset: first.nextOffset })
+  assert.equal(last.nextOffset, null)
+  assert.deepEqual(last.items.map(x => x.name), ['400.txt'])
+})
+test('main reuses the lock held by bootstrap and checkpoints history on close', async (t) => {
+  const qa = await fixture(t, { ownsLock: true })
+  const full = { current: 'a', chats: [{ id: 'a', messages: [{ role: 'user', text: 'sample' }] }] }
+  await qa.invoke('load')
+  await qa.invoke('persist', full)
+  await qa.invoke('persist', { current: 'a', chats: [{ id: 'a', title: 'renamed' }] })
+  const saved = await qa.invoke('load')
+  assert.equal(saved.state.chats[0].messages[0].text, 'sample')
+  const closed = once(qa.win, 'closed')
+  qa.win.close = () => qa.win.emit('closed')
+  qa.win.webContents.send = (_, data) => qa.invoke('closeReady', { id: data.prepareClose })
+  let prevented = false
+  qa.win.emit('close', { preventDefault() { prevented = true } })
+  assert.equal(prevented, true)
+  await closed
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(qa.dir, 'history.json')))
+  assert.equal(checkpoint.chats[0].title, 'renamed')
+  assert.equal(checkpoint.chats[0].messages[0].text, 'sample')
+})
+
+test('close waits for the renderer to send pending messages before checkpointing', async (t) => {
+  const qa = await fixture(t)
+  const full = { current: 'a', chats: [{ id: 'a', messages: [] }] }
+  await qa.invoke('load')
+  await qa.invoke('persist', full)
+  const closed = once(qa.win, 'closed')
+  qa.win.close = () => qa.win.emit('closed')
+  let token
+  qa.win.webContents.send = (name, data) => {
+    if (name === 'update') token = data.prepareClose
+  }
+  qa.win.emit('close', { preventDefault() {} })
+  assert.ok(token)
+  await qa.invoke('closeReady', { id: 'unrelated' })
+  await assert.rejects(qa.send(), /закрыв/i)
+  full.chats[0].messages.push({ role: 'assistant', text: 'last update' })
+  await qa.invoke('persist', full)
+  await qa.invoke('closeReady', { id: token })
+  await closed
+  const checkpoint = JSON.parse(fs.readFileSync(path.join(qa.dir, 'history.json')))
+  assert.equal(checkpoint.chats[0].messages[0].text, 'last update')
+})
+
+test('studio IPC imports and previews a local PNG without opening a network connection',async t=>{
+  const qa = await fixture(t)
+  const data = fs.readFileSync(path.resolve(__dirname,'../icon.png'))
+  const [item] = await qa.invoke('studio',{action:'import',files:[{name:'example.png',data}]})
+  assert.equal(item.width,256)
+  assert.equal(item.kind,'image')
+  assert.equal((await qa.invoke('studio',{action:'preview',id:item.id})).dataUrl,'data:image/png;base64,'+data.toString('base64'))
+  assert.deepEqual(qa.requests,[])
+  await assert.rejects(qa.invoke('studio',{action:'preview',id:'../servers.json'}))
+  assert.equal(await qa.invoke('studio',{action:'forget',id:item.id}),true)
+  assert.deepEqual(await qa.invoke('studio',{action:'list'}),[])
 })

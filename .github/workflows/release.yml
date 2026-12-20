@@ -1,5 +1,5 @@
 # Релиз: после мержа dev -> master (push в master) или вручную.
-# Публикуется, только если версия в package.json ещё не выпускалась (нет такого тега).
+# Повтор продолжает выпуск того же SHA, не меняя уже опубликованные установщики.
 name: Release
 
 on:
@@ -8,45 +8,41 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release
   cancel-in-progress: false
 
 jobs:
-  # Версия из package.json и проверка, что такого тега ещё нет
+  # Тег можно продолжить только для того же SHA. Готовый Release не пересобираем.
   version:
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.ver.outputs.version }}
-      tag: ${{ steps.ver.outputs.tag }}
-      exists: ${{ steps.check.outputs.exists }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      needs_build: ${{ steps.plan.outputs.needs_build }}
+      skip: ${{ steps.plan.outputs.skip }}
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-
-      - name: Прочитать версию из package.json
-        id: ver
-        run: |
-          VERSION=$(node -p "require('./package.json').version")
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Проверить наличие тега на origin
-        id: check
-        run: |
-          if git ls-remote --tags origin "refs/tags/${{ steps.ver.outputs.tag }}" | grep -q .; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Проверить версию, SHA тега и состояние релиза
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/release.js inspect
 
   # Прогон тестов на трёх ОС перед сборкой релиза
   test:
     needs: version
-    if: needs.version.outputs.exists == 'false'
+    if: needs.version.outputs.needs_build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -54,25 +50,31 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm test
 
   # Сборка переносимого Windows x64 установщика (как в AGENTS.md)
   build-windows:
     needs: [version, test]
-    if: needs.version.outputs.exists == 'false'
+    if: needs.version.outputs.needs_build == 'true'
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
 
-      # Бинарник Electron скачивается postinstall-скриптом. Запускаем явно,
+      # Запрашиваем бинарник Electron явно,
       # чтобы ошибка загрузки была видна, а не обнаруживалась при копировании.
       - name: Скачать Electron
         shell: pwsh
@@ -115,7 +117,6 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          npm i --no-save pe-library@2.0.3 resedit@3.1.1
           Push-Location dist/win-x64/stage
           node ../../../packaging/brand.cjs
           Pop-Location
@@ -138,23 +139,28 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: windows-installer
+          if-no-files-found: error
           path: dist/DEM-Setup-${{ needs.version.outputs.version }}-x64.exe
 
   # Сборка Linux (AppImage, deb) через electron-builder
   build-linux:
     needs: [version, test]
-    if: needs.version.outputs.exists == 'false'
+    if: needs.version.outputs.needs_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
-      - run: npx electron-builder --linux AppImage deb --publish never
+      - run: npm ci --no-audit --no-fund
+      - run: npx electron-builder --linux AppImage deb --x64 --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: linux-build
+          if-no-files-found: error
           path: |
             dist/*.AppImage
             dist/*.deb
@@ -162,81 +168,55 @@ jobs:
   # Сборка macOS (dmg, zip) через electron-builder, без подписи
   build-macos:
     needs: [version, test]
-    if: needs.version.outputs.exists == 'false'
+    if: needs.version.outputs.needs_build == 'true'
     runs-on: macos-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: "false"
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npx electron-builder --mac dmg zip --arm64 --x64 --publish never
       - uses: actions/upload-artifact@v4
         with:
           name: macos-build
+          if-no-files-found: error
           path: |
             dist/*.dmg
             dist/*.zip
 
-  # Публикация GitHub Release и обновление ветки publish (манифест автообновления)
+  # Продолжение после готового Release разрешено даже при пропуске build jobs.
   publish:
     needs: [version, build-windows, build-linux, build-macos]
-    if: needs.version.outputs.exists == 'false'
+    if: >-
+      !cancelled() && needs.version.result == 'success' &&
+      needs.version.outputs.skip != 'true' &&
+      (needs.version.outputs.needs_build == 'false' ||
+      (needs.build-windows.result == 'success' &&
+      needs.build-linux.result == 'success' && needs.build-macos.result == 'success'))
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: master
+          ref: ${{ github.sha }}
           fetch-depth: 0
-
+          persist-credentials: true
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-
       - uses: actions/download-artifact@v4
+        if: needs.version.outputs.needs_build == 'true'
         with:
           path: artifacts
-
-      - name: Собрать бандл приложения
-        run: node scripts/make-bundle.js out
-
-      - name: Сформировать release notes из git log
-        run: |
-          TAG="${{ needs.version.outputs.tag }}"
-          PREV_TAG=$(git tag --list 'v*' --sort=-v:refname | grep -v "^${TAG}$" | head -n1 || true)
-          if [ -n "$PREV_TAG" ]; then
-            git log --pretty='- %s' "$PREV_TAG"..HEAD > notes.md
-          else
-            git log --pretty='- %s' -n 20 > notes.md
-          fi
-
-      - name: Создать тег и GitHub Release
+      - name: Опубликовать или завершить выпуск этого SHA
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          VERSION="${{ needs.version.outputs.version }}"
-          TAG="${{ needs.version.outputs.tag }}"
-          gh release create "$TAG" $(find artifacts -type f) --title "DEM $VERSION" --notes-file notes.md
-
-      - name: Обновить ветку publish
-        env:
-          VERSION: ${{ needs.version.outputs.version }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          git fetch origin publish
-          git worktree add ../publish origin/publish -B publish
-
-          cp "out/app-${VERSION}.json.gz" ../publish/
-          node scripts/make-manifest.js "out/app-${VERSION}.json.gz" ../publish/latest.json notes.md
-
-          # Оставляем только 3 последних бандла в ветке publish
-          cd ../publish
-          ls -1 app-*.json.gz | sort -V | head -n -3 | xargs -r rm --
-
-          git add -A
-          git commit -m "publish: ${VERSION}"
-          git push origin publish
+          RELEASE_SHA: ${{ github.sha }}
+        run: node scripts/release.js publish
