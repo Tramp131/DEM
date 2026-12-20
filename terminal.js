@@ -118,25 +118,28 @@ function environment(command, marker, cwd) {
   return env
 }
 function terminate(child) {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+  if (!child.pid) return
   if (windows) {
+    if (child.exitCode !== null || child.signalCode !== null) return
     const killer = spawn(
       path.join(systemDir, 'taskkill.exe'),
       ['/PID', String(child.pid), '/T', '/F'],
       { windowsHide: true, stdio: 'ignore' },
     )
     const fallback = () => {
-      if (child.exitCode === null) child.kill()
+      if (child.exitCode === null && child.signalCode === null) child.kill()
     }
     killer.once('error', fallback)
     killer.once('exit', (code) => {
       if (code) fallback()
     })
   } else {
+    // The shell can exit before its descendants close inherited pipes. Until
+    // close, the process group still needs cancellation even without its leader.
     try {
       process.kill(-child.pid, 'SIGKILL')
     } catch {
-      child.kill()
+      if (child.exitCode === null && child.signalCode === null) child.kill()
     }
   }
 }

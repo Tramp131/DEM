@@ -335,7 +335,8 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
   let done = false,
     reason,
     thinking = '',
-    metadataSize = 0
+    metadataSize = 0,
+    refused = false
   for await (let raw of lines(r.body)) {
     raw = raw.trim()
     if (!raw || (!native && !raw.startsWith('data:'))) continue
@@ -356,6 +357,11 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
     if (typeof reasoning === 'string' && reasoning) {
       if (!thinking) emit({ status: 'Модель обдумывает ответ…' })
       thinking += reasoning
+    }
+    if (!native && typeof delta?.refusal === 'string') {
+      refused = true
+      reply.content += delta.refusal
+      emit({ text: delta.refusal })
     }
     if (typeof delta?.content === 'string' && delta.content) {
       reply.content += delta.content
@@ -397,7 +403,7 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
     }
   }
   if (!done && !reason) throw Error('Соединение прервано до конца ответа')
-  if (calls.length) {
+  if (calls.length && !refused) {
     if (reason === 'length')
       throw Error(
         'Модель достигла лимита длины при подготовке вызова инструмента',
@@ -407,6 +413,7 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
     else if (thinking)
       reply[native ? 'thinking' : 'reasoning_content'] = thinking
   }
+  if (refused) reply.refusal = true
   return finishReply(reply, reason, emit)
 }
 module.exports = { normalize, models, chat }

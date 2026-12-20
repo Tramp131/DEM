@@ -1,0 +1,491 @@
+/* Studio uses the DEM palette and its own layout, independent of the chat. */
+#dem-studio-dialog {
+  width: min(1250px, calc(100vw - 32px));
+  height: min(820px, calc(100vh - 32px));
+  max-width: none;
+  max-height: none;
+  color: var(--text);
+  border-color: #3b3c44;
+  border-radius: 16px;
+  background: var(--surface);
+  overflow: hidden;
+}
+#dem-studio-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+}
+#dem-studio-dialog h3,
+#dem-studio-dialog h4,
+#dem-studio-dialog p,
+#dem-studio-dialog figure {
+  margin: 0;
+}
+#dem-studio-dialog h3 {
+  font-size: 15px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+#dem-studio-dialog h4 {
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 5px;
+}
+#dem-studio-dialog button {
+  min-width: 0;
+  white-space: normal;
+  padding: 7px 10px;
+  line-height: 1.35;
+  justify-content: center;
+  overflow-wrap: anywhere;
+  flex-shrink: 1;
+}
+#dem-studio-dialog .stu-primary {
+  background: var(--accent);
+  color: #271a16;
+  font-weight: 600;
+}
+#dem-studio-dialog .stu-primary:hover:not(:disabled) {
+  background: #ffae8b;
+  color: #201615;
+}
+#dem-studio-dialog .stu-border {
+  background: #292a31;
+  border: 1px solid #3a3b43;
+}
+#dem-studio-dialog .stu-border:hover:not(:disabled) {
+  background: #36373f;
+  border-color: #52535d;
+}
+#dem-studio-dialog .stu-danger {
+  color: #e39b99;
+}
+#dem-studio-dialog .stu-full {
+  width: 100%;
+  margin-top: 6px;
+}
+#dem-studio-dialog .stu-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+#dem-studio-dialog .stu-top,
+#dem-studio-dialog .stu-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 15px;
+}
+#dem-studio-dialog .stu-top {
+  border-bottom: 1px solid var(--line);
+}
+#dem-studio-dialog .stu-title {
+  flex-shrink: 0;
+  min-width: 0;
+}
+#dem-studio-dialog .stu-title h2 {
+  font-size: 20px;
+  line-height: 1.25;
+}
+#dem-studio-dialog .stu-title small {
+  font-size: 11px;
+  line-height: 1.6;
+}
+#dem-studio-dialog .stu-bottom {
+  min-height: 54px;
+  border-top: 1px solid var(--line);
+  padding-block: 9px;
+}
+#dem-studio-dialog .stu-status {
+  flex: 1;
+  color: #9cddbe;
+  font-size: 13px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 70px;
+  overflow-y: auto;
+}
+#dem-studio-dialog .stu-status[data-error='true'] {
+  color: #ffaaa1;
+}
+#dem-studio-dialog .stu-workspace {
+  display: grid;
+  grid-template-columns: minmax(155px, 17%) minmax(0, 1fr) minmax(268px, 29%);
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+}
+#dem-studio-dialog .stu-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+}
+#dem-studio-dialog .stu-library {
+  min-width: 0;
+  overflow-y: auto;
+  padding: 13px 9px;
+  border-right: 1px solid var(--line);
+  background: #191a1e;
+}
+#dem-studio-dialog .stu-library h3 {
+  padding: 4px 8px;
+  color: var(--muted);
+  font-weight: 600;
+  font-size: 12px;
+}
+#dem-studio-dialog .stu-document-list,
+#dem-studio-dialog .stu-version-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-bottom: 15px;
+}
+#dem-studio-dialog .stu-library .stu-note {
+  margin: 3px 8px;
+}
+#dem-studio-dialog .stu-list-button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  padding: 8px;
+}
+#dem-studio-dialog .stu-list-button > span,
+#dem-studio-dialog .stu-list-button > small {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#dem-studio-dialog .stu-list-button > small {
+  margin-top: 2px;
+  font-size: 11px;
+}
+#dem-studio-dialog [aria-pressed='true'] {
+  color: var(--text);
+  border-color: #aa755e;
+  background: #41312d;
+}
+#dem-studio-dialog .stu-center {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  padding: 13px;
+  background: #1b1c21;
+}
+#dem-studio-dialog .stu-file {
+  margin-bottom: 10px;
+  min-width: 0;
+}
+#dem-studio-dialog .stu-file > small {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+#dem-studio-dialog .stu-gallery {
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 10px;
+  min-height: 0;
+  min-width: 0;
+  padding: 10px;
+  background: #121317;
+  border: 1px solid #32333a;
+  border-radius: 10px;
+  overflow: auto;
+}
+#dem-studio-dialog .stu-preview-card {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  overflow: hidden;
+}
+#dem-studio-dialog .stu-preview-card figcaption {
+  max-width: 100%;
+  color: var(--muted);
+  text-align: center;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+#dem-studio-dialog .stu-preview-media {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100% - 28px);
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  border-radius: 3px;
+}
+#dem-studio-dialog .stu-preview-bar,
+#dem-studio-dialog .stu-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+  min-width: 0;
+}
+#dem-studio-dialog .stu-preview-bar > .stu-field {
+  flex: 1 1 115px;
+  display: flex;
+  align-items: center;
+  margin: 0;
+  gap: 6px;
+}
+#dem-studio-dialog .stu-preview-bar > .stu-field > span {
+  white-space: nowrap;
+}
+#dem-studio-dialog .stu-count {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+#dem-studio-dialog .stu-preview-bar .stu-controls button {
+  min-width: 31px;
+  font-size: 17px;
+  line-height: 16px;
+}
+#dem-studio-dialog .stu-editor {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  border-left: 1px solid var(--line);
+}
+#dem-studio-dialog .stu-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 10px 11px;
+  border-bottom: 1px solid var(--line);
+}
+#dem-studio-dialog .stu-tabs button {
+  flex: 1 auto;
+  font-size: 12px;
+  padding: 6px;
+  border: 1px solid transparent;
+}
+#dem-studio-dialog .stu-tabs button[aria-pressed='true'] {
+  border-color: #aa755e;
+}
+#dem-studio-dialog .stu-editor-fields {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 13px;
+}
+#dem-studio-dialog .stu-field {
+  display: block;
+  min-width: 0;
+  margin: 7px 0;
+  color: #d3d4dc;
+  font-size: 12px;
+}
+#dem-studio-dialog .stu-field > span {
+  display: block;
+  margin-bottom: 4px;
+}
+#dem-studio-dialog .stu-controls > .stu-field {
+  flex: 1 1 74px;
+  margin: 4px 0;
+}
+#dem-studio-dialog input,
+#dem-studio-dialog select,
+#dem-studio-dialog textarea {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  background: #17181b;
+  border: 1px solid #404148;
+  border-radius: 7px;
+  line-height: 1.45;
+  font-size: 13px;
+  color: var(--text);
+  outline: none;
+}
+#dem-studio-dialog input:focus,
+#dem-studio-dialog select:focus,
+#dem-studio-dialog textarea:focus {
+  border-color: var(--accent);
+}
+#dem-studio-dialog input[type='color'] {
+  width: 100%;
+  height: 34px;
+  cursor: pointer;
+  padding: 2px 6px;
+}
+#dem-studio-dialog textarea {
+  resize: vertical;
+  min-height: 60px;
+  max-height: 250px;
+}
+#dem-studio-dialog textarea[readonly] {
+  background: #191a1e;
+}
+#dem-studio-dialog .stu-section {
+  border-top: 1px solid var(--line);
+  margin: 12px 0 0;
+  padding: 11px 0 0;
+  min-width: 0;
+}
+#dem-studio-dialog details > summary {
+  color: #d3d4dc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  margin-bottom: 9px;
+}
+#dem-studio-dialog .stu-note {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  margin-bottom: 8px;
+}
+#dem-studio-dialog .stu-empty {
+  align-self: center;
+  color: var(--faint);
+  text-align: center;
+}
+#dem-studio-dialog .stu-gallery:has(.stu-draft-slide) {
+  flex-direction: column;
+  justify-content: center;
+}
+#dem-studio-dialog .stu-draft-slide {
+  align-self: center;
+  width: min(100%, 680px);
+  aspect-ratio: 16 / 9;
+  min-height: 120px;
+  max-height: 100%;
+  padding: clamp(12px, 2vw, 30px);
+  color: #292127;
+  background: #fff;
+  box-shadow: 0 3px 12px #0005;
+  border-top: 5px solid var(--accent);
+  border-radius: 3px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+#dem-studio-dialog .stu-draft-slide > strong {
+  display: block;
+  font-size: clamp(16px, 2vw, 28px);
+  line-height: 1.2;
+  margin-bottom: 10px;
+}
+#dem-studio-dialog .stu-draft-slide > p,
+#dem-studio-dialog .stu-draft-slide > ul {
+  font-size: clamp(12px, 1.3vw, 16px);
+  line-height: 1.45;
+  white-space: pre-wrap;
+}
+#dem-studio-dialog .stu-draft-slide > ul {
+  margin: 8px 0;
+  padding-left: 17px;
+}
+#dem-studio-dialog .stu-draft-media {
+  color: #6d6262;
+  background: #f0edec;
+  padding: 5px 8px;
+  margin: 4px 0;
+}
+#dem-studio-dialog .stu-draft-strip {
+  display: flex;
+  gap: 5px;
+  min-height: 32px;
+  flex-shrink: 0;
+  overflow: auto;
+}
+#dem-studio-dialog .stu-draft-strip button {
+  justify-content: flex-start;
+  flex: 0 0 113px;
+  overflow: hidden;
+  white-space: nowrap;
+  display: block;
+  text-overflow: ellipsis;
+  font-size: 11px;
+}
+@media (max-width: 830px) {
+  #dem-studio-dialog {
+    width: calc(100vw - 16px);
+    height: calc(100vh - 16px);
+  }
+  #dem-studio-dialog .stu-workspace {
+    grid-template-columns: minmax(0, 1fr) minmax(255px, 42%);
+    grid-template-rows: 104px minmax(0, 1fr);
+  }
+  #dem-studio-dialog .stu-library {
+    grid-column: 1 / -1;
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+    padding: 3px 8px;
+  }
+  #dem-studio-dialog .stu-library > fieldset {
+    display: grid;
+    grid-template-columns: 63px minmax(0, 1fr);
+    align-items: center;
+  }
+  #dem-studio-dialog .stu-document-list,
+  #dem-studio-dialog .stu-version-list {
+    flex-direction: row;
+    overflow-x: auto;
+    margin: 0;
+  }
+  #dem-studio-dialog .stu-list-button {
+    width: 150px;
+    flex: 0 0 150px;
+  }
+}
+@media (max-width: 575px) {
+  #dem-studio-dialog .stu-top {
+    flex-wrap: wrap;
+  }
+  #dem-studio-dialog .stu-workspace {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  #dem-studio-dialog .stu-library,
+  #dem-studio-dialog .stu-center,
+  #dem-studio-dialog .stu-editor {
+    flex: 0 0 auto;
+  }
+  #dem-studio-dialog .stu-center {
+    min-height: 290px;
+  }
+  #dem-studio-dialog .stu-editor {
+    border-left: 0;
+    border-top: 1px solid var(--line);
+  }
+}
+#dem-studio-dialog .stu-checkbox {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 12px 0 4px;
+  color: #d3d4dc;
+  font-size: 13px;
+  cursor: pointer;
+}
+#dem-studio-dialog .stu-checkbox > input[type='checkbox'] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}

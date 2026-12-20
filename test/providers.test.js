@@ -355,3 +355,17 @@ test('DeepSeek accepts historical text turns in project mode', async (t) => {
   assert.deepEqual(requests[0].thinking, { type: 'disabled' })
   assert.equal(requests[1].thinking, undefined)
 })
+
+
+test('Chat Completions displays refusal without dispatching mixed tool calls', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => openAIEvents([
+    { tool_calls: [{ index: 0, id: 'call', function: { name: 'run_command', arguments: '{}' } }] },
+    { refusal: 'Не ' }, { refusal: 'могу.' },
+  ], 'tool_calls'))
+  const emitted = []
+  const reply = await api.chat({ type: 'openai', url: 'https://example.test/v1', model: 'test' }, [], tools, new AbortController().signal, (e) => emitted.push(e))
+  assert.equal(reply.content, 'Не могу.')
+  assert.equal(reply.tool_calls, undefined)
+  assert.equal(reply.refusal, true)
+  assert.equal(emitted.map((e) => e.text || '').join(''), 'Не могу.')
+})

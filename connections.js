@@ -181,6 +181,7 @@ async function signIn(kind, id) {
     const result = await dem.login({ kind, id })
     await syncProfiles(result.profiles)
     if (cancelled || !container.isConnected || !dialog.open) return
+    if (result.warning) alert(result.warning)
     const saved = profiles.find((p) => p.id === result.id)
     if (result.error) {
       manageAccount(saved)

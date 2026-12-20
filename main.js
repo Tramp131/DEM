@@ -13,6 +13,9 @@ const {
 const fs = require('node:fs'),
   path = require('node:path')
 const { pathToFileURL } = require('node:url')
+const { createHistory } = require('./history')
+const { createStudio, supportsMedia } = require('./studio')
+const { createRenderer } = require('./studio-render')
 const api = require('./provider'),
   ws = require('./workspace')
 app.setName('DEM')
@@ -23,7 +26,12 @@ let win,
   job,
   approval,
   profileFile,
-  stateFile,
+  historyStore,
+  studio,
+  rendererLoaded = false,
+  closing = false,
+  pendingClose,
+  restartOnClose = false,
   profiles = []
 function load(file, fallback) {
   if (!fs.existsSync(file)) return fallback
@@ -72,12 +80,30 @@ const accounts = createAccounts({
     return id
   },
 })
-handle('load', () => ({
-  state: load(stateFile, null),
-  profiles: accounts.visible(),
-  presets,
-}))
-handle('persist', (data) => save(stateFile, data))
+handle('load', async () => {
+  const state = await historyStore.load()
+  rendererLoaded = true
+  return { state, profiles: accounts.visible(), presets }
+})
+handle('closeReady', ({ id, error }) => {
+  if (pendingClose && pendingClose.id === id) pendingClose.finish(error)
+})
+function finishRendererSave() {
+  if (!rendererLoaded) return
+  const id = crypto.randomUUID()
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => finish('Окно не подтвердило сохранение истории'), 15000)
+    function finish(error) {
+      clearTimeout(timer)
+      pendingClose = null
+      if (error) reject(Error(error))
+      else resolve()
+    }
+    pendingClose = { id, finish }
+    try { emit({ prepareClose: id }) } catch (e) { finish(e.message) }
+  })
+}
+handle('persist', (data) => historyStore.save(data))
 
 // Автообновление из ветки publish. Токен чтения хранится в safeStorage.
 const { createUpdater } = require('./updater')
@@ -118,8 +144,10 @@ handle('updateToken', async (token) => {
   return checkUpdates()
 })
 handle('updateRestart', () => {
-  app.relaunch()
-  app.exit(0)
+  if (job || consoleSession.busy || studio?.busy)
+    throw Error('Дождитесь окончания текущей операции')
+  restartOnClose = true
+  win.close()
 })
 handle('probe', accounts.probe)
 handle('store', accounts.store)
@@ -129,13 +157,47 @@ handle('cancelLogin', accounts.cancel)
 handle('catalog', accounts.reload)
 handle('browser', accounts.browser)
 handle('copy', (s) => clipboard.writeText(s))
+const mediaFilter = { name: 'Изображения и презентации', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pptx'] }
+function startStudio(dir) {
+  return createStudio({
+    dir, accounts, ...createRenderer(BrowserWindow),
+    pick: async () => (await dialog.showOpenDialog(win, {
+      title: 'Открыть локальную копию в студии',
+      properties: ['openFile', 'multiSelections'], filters: [mediaFilter],
+    })).filePaths,
+    selectSave: async ({ name, ext }) => (await dialog.showSaveDialog(win, {
+      title: 'Сохранить копию', defaultPath: path.basename(name),
+      filters: [{ name: ext.toUpperCase(), extensions: ext === 'jpeg' ? ['jpeg','jpg'] : [ext] }],
+    })).filePath,
+    confirmReplace: async file => (await dialog.showMessageBox(win, {
+      type: 'warning', message: 'Заменить существующий файл?',
+      detail: file + '\nСтарая версия сохранится рядом с расширением .bak.',
+      buttons: ['Отмена', 'Заменить с копией'], defaultId: 0, cancelId: 0,
+    })).response === 1,
+    consent: async ({ recipient, model, purpose, data, prompt }) => (await dialog.showMessageBox(win, {
+      type: 'question', message: 'Передать данные модели?',
+      detail: [purpose, 'Получатель — ' + recipient, 'Модель — ' + model, 'Данные — ' + data,
+        'Сервис может списать плату за запрос.', '', prompt.slice(0, 1000) +
+        (prompt.length > 1000 ? '…' : '')].join('\n'),
+      buttons: ['Отмена', 'Передать один раз'], defaultId: 0, cancelId: 0, noLink: true,
+    })).response === 1,
+  })
+}
+handle('studio', args => {
+  if (args?.action !== 'cancel' && (closing || job || consoleSession.busy))
+    throw Error('Дождитесь окончания текущей операции')
+  return studio.request(args)
+})
 handle('pick', async () => {
   const { filePaths } = await dialog.showOpenDialog(win, {
     properties: ['openFile', 'multiSelections'],
-    title: 'Прикрепить текстовые файлы UTF-8',
+    title: 'Прикрепить текст UTF-8, изображение или презентацию PPTX',
   })
   if (filePaths.length > 8) throw Error('За раз можно выбрать до 8 файлов')
-  return filePaths.map((f) => ({ name: path.basename(f), text: ws.read(f) }))
+  const files = []
+  for (const f of filePaths)
+    files.push(supportsMedia(f) ? await studio.importFile(f) : { name: path.basename(f), text: ws.read(f) })
+  return files
 })
 handle('export', async ({ name, text }) => {
   const { filePath } = await dialog.showSaveDialog(win, {
@@ -202,7 +264,7 @@ const consoleSession = terminal({ ask, emit: (terminal) => emit({ terminal }) })
 let terminalDir
 handle('terminalInfo', () => terminalDir || root || app.getPath('home'))
 handle('command', async (command) => {
-  if (job) throw Error('Дождитесь ответа модели или остановите генерацию')
+  if (job || studio?.busy) throw Error('Дождитесь ответа модели или остановите генерацию')
   const result = await consoleSession.request({
     command,
     cwd: terminalDir || root || app.getPath('home'),
@@ -213,7 +275,7 @@ handle('command', async (command) => {
 handle('interrupt', () => consoleSession.stop())
 
 handle('folder', async () => {
-  if (job || consoleSession.busy)
+  if (job || consoleSession.busy || studio?.busy)
     throw Error('Дождитесь окончания текущей операции')
   const { filePaths } = await dialog.showOpenDialog(win, {
     properties: ['openDirectory'],
@@ -223,15 +285,19 @@ handle('folder', async () => {
   const f = fs.realpathSync(filePaths[0])
   if (path.parse(f).root === f || f === app.getPath('home'))
     throw Error('Выберите папку отдельного проекта')
-  const items = ws.list(f, '')
+  const page = await ws.listPage(f, '')
   terminalDir = f
   root = f
-  return { root, items }
+  return { root, ...page }
 })
-handle('list', (rel) => ws.list(root, rel))
-handle('view', (rel) => ws.read(ws.resolve(root, rel)))
+handle('list', ({ rel, offset }) => ws.listPage(root, rel, offset))
+handle('view', (rel) => {
+  const file = ws.resolve(root, rel)
+  return supportsMedia(file) ? studio.importFile(file) : ws.read(file)
+})
 handle('approve', (ok) => approval?.(ok === true))
 function stop() {
+  studio?.stop()
   accounts.cancel()
   job?.abort()
   consoleSession.stop()
@@ -241,7 +307,8 @@ handle('stop', stop)
 handle(
   'chat',
   async ({ id, model, history, system, folder, terminalCommand }) => {
-    if (job || consoleSession.busy)
+    if (closing) throw Error('Окно закрывается')
+    if (job || consoleSession.busy || studio?.busy)
       throw Error('Уже выполняется запрос или команда')
 
     if (folder && folder !== root) throw Error('Выберите папку проекта заново')
@@ -402,6 +469,7 @@ handle(
             },
             initialLocal && !textOnly,
           )
+          if (answer.refusal) return { answer, buffered }
           if (!textOnly) return { answer, calls: answer.tool_calls, buffered }
           if (answer.tool_calls?.length)
             throw Error('В этом режиме вызовы API-инструментов отключены.')
@@ -409,11 +477,12 @@ handle(
           return proposal ? { answer, calls: [proposal] } : { answer, buffered }
         }
         let response
+        const publishedBefore = transcript.text.length
         try {
           response = await invoke()
         } catch (e) {
           signal.throwIfAborted()
-          if (e.expired && p.auth === 'chatgpt') {
+          if (e.expired && p.auth === 'chatgpt' && transcript.text.length === publishedBefore) {
             p = { ...(await accounts.active(id, true)), model }
           } else if (
             i === 0 &&
@@ -434,6 +503,7 @@ handle(
         }
         if (
           initialLocal &&
+          !response.answer.refusal &&
           !response.calls?.length &&
           (task.explicit ||
             task.network ||
@@ -460,6 +530,7 @@ handle(
             response = await invoke()
           }
           if (
+            !response.answer.refusal &&
             !response.calls?.length &&
             (computer.noAccess(response.answer.content) ||
               (task.explicit && !response.answer.content.trim().endsWith('?')))
@@ -530,7 +601,8 @@ handle(
     }
   },
 )
-if (!app.requestSingleInstanceLock()) app.quit()
+// Older installed bootstraps do not acquire the lock before loading main.
+if (!app.hasSingleInstanceLock?.() && !app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', () => {
     if (win) {
@@ -544,7 +616,8 @@ else {
       const dir = app.getPath('userData')
       fs.mkdirSync(dir, { recursive: true })
       profileFile = path.join(dir, 'servers.json')
-      stateFile = path.join(dir, 'history.json')
+      historyStore = createHistory(dir)
+      studio = startStudio(dir)
       profiles = load(profileFile, [])
       Menu.setApplicationMenu(null)
       session.defaultSession.setPermissionRequestHandler((wc, perm, cb) =>
@@ -568,11 +641,48 @@ else {
       })
       win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
       win.webContents.on('will-navigate', (e) => e.preventDefault())
-      win.webContents.on('render-process-gone', stop)
-      win.webContents.on('did-start-loading', stop)
+      function resetRenderer() {
+        rendererLoaded = false
+        pendingClose?.finish('Окно закрылось до завершения сохранения')
+        stop()
+      }
+      win.webContents.on('render-process-gone', resetRenderer)
+      win.webContents.on('did-start-loading', resetRenderer)
+      // A regular exit or update restart must finish queued writes first.
+      let readyToClose = false
+      win.on('close', async (event) => {
+        if (readyToClose) return
+        event.preventDefault()
+        if (closing) return
+        closing = true
+        win.setEnabled(false)
+        stop()
+        try {
+          await finishRendererSave()
+          await historyStore.flush()
+        } catch (error) {
+          restartOnClose = false
+          win.setEnabled(true)
+          const choice = await dialog.showMessageBox(win, {
+            type: 'error',
+            message: 'Не удалось сохранить историю',
+            detail: error.message,
+            buttons: ['Остаться', 'Закрыть без сохранения'],
+            defaultId: 0,
+            cancelId: 0,
+          })
+          if (choice.response !== 1) {
+            closing = false
+            return
+          }
+        }
+        readyToClose = true
+        win?.close()
+      })
       win.on('closed', () => {
         stop()
         win = null
+        if (restartOnClose) app.relaunch()
         app.quit()
       })
       win.loadURL(page)
@@ -583,7 +693,11 @@ else {
           electron: process.versions.electron,
           getToken: readUpdateToken,
         })
-        updater.markGood()
+        try {
+          updater.markGood()
+        } catch (error) {
+          updateState = { state: 'error', message: error.message }
+        }
         if (app.isPackaged || process.env.DEM_UPDATE_DEV) {
           setTimeout(checkUpdates, 15000)
           updateTimer = setInterval(checkUpdates, 4 * 3600 * 1000)

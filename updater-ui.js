@@ -10,18 +10,18 @@ function button(label, fn) {
   b.onclick = fn
   return b
 }
-function render(s) {
+function renderUpdater(s) {
   if (!s || s.state === 'none' || s.state === 'busy') return (box.hidden = true)
   if (s.state === 'ready')
-    return row('Обновление ' + s.version + ' установлено.', button('Перезапустить', () => dem.updateRestart().catch(() => {})), button('Позже', () => (box.hidden = true)))
+    return row('Обновление ' + s.version + ' установлено.', button('Перезапустить', () => dem.updateRestart().catch((e) => row(e.message, button('Закрыть', () => (box.hidden = true))))), button('Позже', () => (box.hidden = true)))
   if (s.state === 'installer')
     return row(s.message + '. Скачайте установщик из релиза на GitHub.', button('Закрыть', () => (box.hidden = true)))
   if (s.state === 'auth') {
     const input = Object.assign(document.createElement('input'), { type: 'password', placeholder: 'Токен GitHub (чтение)', autocomplete: 'off' })
-    return row(s.message, input, button('Сохранить', () => dem.updateToken(input.value).then(render).catch((e) => row(e.message, button('Закрыть', () => (box.hidden = true))))), button('Позже', () => (box.hidden = true)))
+    return row(s.message, input, button('Сохранить', () => dem.updateToken(input.value).then(renderUpdater).catch((e) => row(e.message, button('Закрыть', () => (box.hidden = true))))), button('Позже', () => (box.hidden = true)))
   }
   // Ошибки сети не показываем: повторим проверку через несколько часов.
   box.hidden = true
 }
-dem.onUpdater(render)
-dem.updateState().then(render).catch(() => {})
+dem.onUpdater(renderUpdater)
+dem.updateState().then(renderUpdater).catch(() => {})

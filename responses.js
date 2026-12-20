@@ -120,7 +120,7 @@ async function request(path, key, body, signal) {
     }
     if (redirect)
       throw Error('Сервер перенаправил запрос; перенаправления запрещены')
-    throw Error('Не удалось соединиться с API OpenAI')
+    throw Object.assign(Error('Не удалось соединиться с API OpenAI'), { temporary: true })
   }
   if (!response.ok) {
     let data
@@ -134,8 +134,23 @@ async function request(path, key, body, signal) {
 }
 
 async function models(p) {
-  const r = await request('/models', token(p), null, AbortSignal.timeout(15000))
-  const json = await r.json().catch(() => ({}))
+  const signal = AbortSignal.timeout(15000)
+  let json
+  try {
+    const r = await request('/models', token(p), null, signal)
+    json = await r.json().catch((error) => {
+      if (signal.aborted) throw error
+      if (error instanceof TypeError || error.name === 'AbortError')
+        throw Object.assign(Error('Соединение прервано при получении каталога моделей'), { temporary: true })
+      return {}
+    })
+  } catch (error) {
+    // This signal belongs to discovery, not to a user cancellation. Timeout
+    // can interrupt either fetch itself or reading the successful JSON body.
+    if (signal.aborted)
+      throw Object.assign(Error('Превышено время ожидания каталога моделей'), { temporary: true })
+    throw error
+  }
   if (!Array.isArray(json.models)) throw Error('API не вернул каталог моделей')
   return json.models
     .filter(
@@ -207,47 +222,116 @@ async function chat(p, messages, tools, signal, emit) {
   const r = await request('/responses', token(p), body, signal)
   if (!r.body) throw Error('API не вернул поток ответа')
   let content = '',
-    completed = false
+    completed = false,
+    refused = false
   const calls = new Map()
+  const refusals = new Map()
+  const limit = 2000000
+  const formatError = () => Error('Ошибка формата потока API OpenAI')
+  function object(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw formatError()
+    return value
+  }
+  function string(value, fallback = '') {
+    if (value === undefined) return fallback
+    if (typeof value !== 'string') throw formatError()
+    return value
+  }
+  function array(value) {
+    if (value === undefined) return []
+    if (!Array.isArray(value)) throw formatError()
+    return value
+  }
+  function position(value = 0) {
+    if (!Number.isSafeInteger(value) || value < 0) throw formatError()
+    return value
+  }
+  function checkSize(extra = 0) {
+    let size = content.length + extra
+    for (const call of calls.values())
+      size += call.id.length + call.name.length + call.arguments.length
+    if (calls.size > 12 || refusals.size > 12 || size > limit)
+      throw Error('Ответ превысил ограничение DEM')
+  }
+  function append(text) {
+    checkSize(text.length)
+    content += text
+    if (text) emit({ text })
+  }
+  function updateCall(item, index) {
+    const prior = calls.get(index)
+    calls.set(index, {
+      id: string(item.call_id, prior?.id || ''),
+      name: string(item.name, prior?.name || ''),
+      arguments: string(item.arguments, prior?.arguments || ''),
+    })
+    checkSize()
+  }
+  function refusal(text, index = 0, part = 0, delta = false) {
+    const key = position(index) + ':' + position(part)
+    const prior = refusals.get(key) || ''
+    const value = string(text, delta ? '' : prior)
+    if (!refusals.has(key) && refusals.size >= 12)
+      throw Error('Ответ превысил ограничение DEM')
+    // Delta fragments are already new text: scanning their entire accumulated
+    // prefix on every fragment would turn a long refusal into quadratic work.
+    const next = delta ? prior + value : value
+    const suffix = delta ? value :
+      next === prior ? '' : next.startsWith(prior) ? next.slice(prior.length) : '\n' + next
+    checkSize(suffix.length)
+    refused = true
+    refusals.set(key, next)
+    append(suffix)
+  }
+  function finalItem(item, index) {
+    object(item)
+    if (typeof item.type !== 'string') throw formatError()
+    if (item.type === 'function_call') updateCall(item, position(index))
+    if (item.type === 'message')
+      for (const [part, block] of array(item.content).entries()) {
+        object(block)
+        if (typeof block.type !== 'string') throw formatError()
+        if (block.type === 'refusal') refusal(block.refusal, index, part)
+      }
+    checkSize()
+  }
   for await (let raw of lines(r.body)) {
     raw = raw.trim()
     if (!raw || !raw.startsWith('data:')) continue
     raw = raw.slice(5).trim()
     if (raw === '[DONE]') break
+    // Terminal snapshots can replace an argument or contain data absent from
+    // deltas; bound them before consuming any final item.
+    if (raw.length > limit) throw Error('Ответ превысил ограничение DEM')
     let event
     try {
       event = JSON.parse(raw)
     } catch {
       throw Error('Ошибка формата потока API OpenAI')
     }
-    if (event.type === 'response.output_text.delta') {
-      if (typeof event.delta === 'string') {
-        content += event.delta
-        emit({ text: event.delta })
-      }
-    } else if (
-      event.type === 'response.output_item.added' &&
-      event.item?.type === 'function_call'
-    ) {
-      calls.set(event.output_index, {
-        id: event.item.call_id,
-        name: event.item.name,
-        arguments: event.item.arguments || '',
-      })
+    object(event)
+    if (typeof event.type !== 'string') throw formatError()
+    const index = position(event.output_index)
+    position(event.content_index)
+    if (event.type === 'response.refusal.delta' || event.type === 'response.refusal.done') {
+      refusal(event.type === 'response.refusal.delta' ? event.delta : event.refusal, index, event.content_index,
+        event.type === 'response.refusal.delta')
+    } else if (event.type === 'response.output_text.delta') {
+      append(string(event.delta))
+    } else if (event.type === 'response.output_item.added') {
+      object(event.item)
+      if (typeof event.item.type !== 'string') throw formatError()
+      if (event.item.type === 'function_call') updateCall(event.item, index)
     } else if (event.type === 'response.function_call_arguments.delta') {
-      const call = calls.get(event.output_index)
-      if (call) call.arguments += event.delta || ''
-    } else if (
-      event.type === 'response.output_item.done' &&
-      event.item?.type === 'function_call'
-    ) {
-      const call = calls.get(event.output_index) || {}
-      calls.set(event.output_index, {
-        ...call,
-        id: event.item.call_id || call.id,
-        name: event.item.name || call.name,
-        arguments: event.item.arguments ?? call.arguments ?? '',
-      })
+      const text = string(event.delta)
+      const call = calls.get(index)
+      if (call) call.arguments += text
+    } else if (event.type === 'response.function_call_arguments.done') {
+      const call = calls.get(index)
+      const text = string(event.arguments, call?.arguments || '')
+      if (call) call.arguments = text
+    } else if (event.type === 'response.output_item.done') {
+      finalItem(event.item, index)
     } else if (
       event.type === 'response.failed' ||
       event.type === 'response.incomplete' ||
@@ -255,20 +339,24 @@ async function chat(p, messages, tools, signal, emit) {
     ) {
       const error = event.response?.error || event.error || event
       throw apiError(error.status, error.code)
-    } else if (event.type === 'response.completed') completed = true
-    if (calls.size > 12 || content.length > 2000000)
-      throw Error('Ответ превысил ограничение DEM')
+    } else if (event.type === 'response.completed') {
+      if (event.response !== undefined) object(event.response)
+      for (const [index, item] of array(event.response?.output).entries()) finalItem(item, index)
+      completed = true
+    }
+    checkSize()
   }
   if (!completed) throw Error('Поток завершился до response.completed')
+  if (!refused && [...calls.values()].some((call) => !call.id || !call.name)) throw formatError()
   const toolCalls = [...calls.values()].map((call) => ({
     type: 'function',
     id: call.id,
     function: { name: call.name, arguments: call.arguments },
   }))
-  if (toolCalls.length)
+  if (toolCalls.length && !refused)
     return { role: 'assistant', content, tool_calls: toolCalls }
   if (!content.trim()) throw Error('В ответе нет текста')
-  return { role: 'assistant', content }
+  return { role: 'assistant', content, ...(refused ? { refusal: true } : {}) }
 }
 
 module.exports = { models, chat }

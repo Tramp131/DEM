@@ -170,3 +170,27 @@ test('bash/zsh: executes exactly the approved multi-line script once', posix, as
   assert.deepEqual(approvals, [script])
   assert.equal(data.share.trim(), 'Проверка 42')
 })
+
+for (const action of ['stop', 'timeout']) {
+  test('bash/zsh: ' + action + ' kills descendants after the shell leader exits', posix, async () => {
+    let stopTimer
+    const started = Date.now()
+    const term = terminal({
+      ask: () => true,
+      timeout: action === 'timeout' ? 350 : 5000,
+      emit(event) {
+        if (action === 'stop' && event.kind === 'text' && event.text.includes('child-ready'))
+          stopTimer = setTimeout(() => term.stop(), 150)
+      },
+    })
+    try {
+      const result = await term.request({ command: 'sleep 2 & echo child-ready; exit 0', cwd })
+      assert.match(result.summary, action === 'stop' ? /пользователем/ : /тайм-ауту/)
+      assert.ok(Date.now() - started < 1500, 'must stop inherited pipes before the bounded child sleep finishes')
+      assert.equal(term.busy, false)
+    } finally {
+      clearTimeout(stopTimer)
+      term.stop()
+    }
+  })
+}

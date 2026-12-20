@@ -1,6 +1,7 @@
 'use strict'
 const fs = require('node:fs'),
   path = require('node:path')
+const { randomUUID } = require('node:crypto')
 const max = 192 * 1024
 const blocked =
   /^(\.|node_modules$|__pycache__$|target$|dist$|credentials(?:\.|$)|id_(rsa|ed25519))|\.(pem|key|bak|pfx|p12|exe|dll|lnk|sys|com|scr|reg|url|msi|hta|cmd|bat|vbs)$/i
@@ -32,19 +33,26 @@ function resolve(root, rel, create = false) {
   }
   return full
 }
-function list(root, rel) {
-  return fs
-    .readdirSync(resolve(root, rel), { withFileTypes: true })
+async function listPage(root, rel, offset = 0) {
+  if (!Number.isSafeInteger(offset) || offset < 0)
+    throw Error('Нужен целый неотрицательный offset')
+  const entries = await fs.promises.readdir(resolve(root, rel), {
+    withFileTypes: true,
+  })
+  const sorted = entries
     .filter((x) => !blocked.test(x.name) && (x.isFile() || x.isDirectory()))
-    .map((x) => ({
-      dir: x.isDirectory(),
-      name: x.name,
-      path: rel && rel !== '.' ? rel + '/' + x.name : x.name,
-    }))
     .sort(
-      (a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name),
+      (a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name),
     )
-    .slice(0, 400)
+  const items = sorted.slice(offset, offset + 400).map((x) => ({
+    dir: x.isDirectory(),
+    name: x.name,
+    path: rel && rel !== '.' ? rel + '/' + x.name : x.name,
+  }))
+  return {
+    items,
+    nextOffset: offset + items.length < sorted.length ? offset + items.length : null,
+  }
 }
 function read(file) {
   const st = fs.statSync(file)
@@ -74,6 +82,15 @@ const tools = [
           type: 'string',
           description: 'Relative path from project root',
         },
+        ...(name === 'list_files'
+          ? {
+              offset: {
+                type: 'integer',
+                minimum: 0,
+                description: 'Continue a previous listing using its next offset. Default 0.',
+              },
+            }
+          : {}),
         ...(name === 'write_file'
           ? { content: { type: 'string', description: 'Complete file text' } }
           : {}),
@@ -86,13 +103,17 @@ async function execute(root, call, seen, approve) {
   const { name, arguments: args } = call.function
   if (!tools.some((t) => t.function.name === name))
     throw Error('Неизвестный инструмент')
-  const { path: rel, content } =
+  const { path: rel, content, offset } =
     typeof args === 'string' ? JSON.parse(args) : args
-  const file = resolve(root, rel, name === 'write_file')
-  if (name === 'list_files')
-    return list(root, rel)
+  if (name === 'list_files') {
+    const page = await listPage(root, rel, offset)
+    const text = page.items
       .map((x) => x.path + (x.dir ? '/' : ''))
       .join('\n')
+    return text + (page.nextOffset === null ? '' :
+      '\n[Список продолжается. Вызови list_files с тем же path и offset: ' + page.nextOffset + ']')
+  }
+  const file = resolve(root, rel, name === 'write_file')
   if (name === 'read_file') {
     const value = read(file)
     seen.set(file, value)
@@ -105,23 +126,69 @@ async function execute(root, call, seen, approve) {
   )
     throw Error('Нужен текст до 192 КБ')
   const exists = fs.existsSync(file)
+  const original = exists ? fs.lstatSync(file) : null
   if (exists && (!seen.has(file) || read(file) !== seen.get(file)))
     throw Error('Сначала прочитай актуальный файл')
   if (
     !(await approve({ file, content, before: exists ? seen.get(file) : null }))
   )
     return 'Запись отклонена пользователем'
-  if (resolve(root, rel, true) !== file) throw Error('Путь изменён')
-  if (exists) {
-    if (read(file) !== seen.get(file)) throw Error('Файл изменился')
-    fs.copyFileSync(
-      file,
-      file + '.dem-' + Date.now() + '.bak',
-      fs.constants.COPYFILE_EXCL,
+  const validate = () => {
+    if (resolve(root, rel, true) !== file) throw Error('Путь изменён')
+    const current = fs.lstatSync(file, { throwIfNoEntry: false })
+    if (!exists) {
+      if (current) throw Error('Файл уже появился')
+    } else if (
+      !current || current.dev !== original.dev || current.ino !== original.ino ||
+      current.mode !== original.mode || current.uid !== original.uid || current.gid !== original.gid ||
+      current.nlink !== 1 || read(file) !== seen.get(file)
     )
+      throw Error('Файл изменился')
+    // Rename permission on the parent must not bypass the original file's ACL/mode.
+    if (exists) fs.accessSync(file, fs.constants.W_OK)
   }
-  fs.writeFileSync(file, content, { flag: exists ? 'w' : 'wx' })
+  validate()
+  const temporary = path.join(path.dirname(file), '.dem-' + randomUUID() + '.tmp')
+  let fd,
+    created = false
+  try {
+    fd = fs.openSync(
+      temporary,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600,
+    )
+    created = true
+    fs.writeFileSync(fd, content, 'utf8')
+    if (original) {
+      if (process.platform !== 'win32') {
+        const prepared = fs.fstatSync(fd)
+        if (prepared.uid !== original.uid || prepared.gid !== original.gid)
+          fs.fchownSync(fd, original.uid, original.gid)
+      }
+      fs.fchmodSync(fd, original.mode & 0o777)
+    }
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = undefined
+    validate()
+    if (exists) {
+      fs.copyFileSync(
+        file,
+        file + '.dem-' + randomUUID() + '.bak',
+        fs.constants.COPYFILE_EXCL,
+      )
+      validate()
+      fs.renameSync(temporary, file)
+    } else {
+      // Linking installs the prepared file atomically without replacing a file
+      // created by another process after validation.
+      fs.linkSync(temporary, file)
+    }
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+    if (created) fs.rmSync(temporary, { force: true })
+  }
   seen.set(file, content)
   return 'Сохранено: ' + rel
 }
-module.exports = { tools, resolve, list, read, execute }
+module.exports = { tools, resolve, listPage, read, execute }
