@@ -135,7 +135,13 @@ test('invalid JSON, page URLs and oversized payloads cannot establish a session'
     { client, url: site, title: 'x'.repeat(201) },
     { client, url: site, title: 'x'.repeat(1100000) },
   ]) {
-    const response = await post(code, 'connect', body)
+    // Сервер отвечает 413 и закрывает соединение, не дочитав мегабайтное тело.
+    // На macOS и Windows клиент при этом может получить ECONNRESET или EPIPE
+    // раньше, чем разберёт ответ. Для теста это тоже отказ.
+    const response = await post(code, 'connect', body).catch((error) => {
+      if (['ECONNRESET', 'EPIPE'].includes(error.code)) return { status: 413 }
+      throw error
+    })
     assert.ok(response.status >= 400 && response.status < 500)
   }
   assert.deepEqual(bridge.status(), { state: 'waiting' })
