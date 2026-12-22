@@ -14,6 +14,8 @@ const fs = require('node:fs'),
   path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createHistory } = require('./history')
+const { webIntent } = require('./web-intent')
+const { createWebSession } = require('./web-session')
 const { createStudio, supportsMedia } = require('./studio')
 const { createRenderer } = require('./studio-render')
 const api = require('./provider'),
@@ -28,6 +30,7 @@ let win,
   profileFile,
   historyStore,
   studio,
+  web,
   rendererLoaded = false,
   closing = false,
   pendingClose,
@@ -156,6 +159,10 @@ handle('login', accounts.login)
 handle('cancelLogin', accounts.cancel)
 handle('catalog', accounts.reload)
 handle('browser', accounts.browser)
+handle('webControl', args => {
+  if (closing && args?.action !== 'stop') throw Error('Окно закрывается')
+  return web.control(args)
+})
 handle('copy', (s) => clipboard.writeText(s))
 const mediaFilter = { name: 'Изображения и презентации', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pptx'] }
 function startStudio(dir) {
@@ -306,7 +313,7 @@ function stop() {
 handle('stop', stop)
 handle(
   'chat',
-  async ({ id, model, history, system, folder, terminalCommand }) => {
+  async ({ id, model, history, system, folder, terminalCommand, webRequest }) => {
     if (closing) throw Error('Окно закрывается')
     if (job || consoleSession.busy || studio?.busy)
       throw Error('Уже выполняется запрос или команда')
@@ -317,6 +324,19 @@ handle(
     if (user?.role !== 'user' || typeof user.content !== 'string')
       throw Error('Нет запроса пользователя')
     const manual = terminalCommand !== undefined
+    // Web tasks cannot invoke project tools, terminal scripts or previous
+    // chat history. Only the user's current instruction enters this path.
+    const browse = !manual && webIntent(user.content)
+    if (webRequest && !browse) throw Error('Некорректное задание браузера')
+    if (browse) {
+      job = new AbortController()
+      try {
+        const answer = await web.run({ profile:id, model, text:user.content }, job.signal)
+        return { ...answer, done:true, profiles:accounts.visible() }
+      } catch (e) {
+        return { text:'', done:false, error:e.message, profiles:accounts.visible() }
+      } finally { job = null }
+    }
     const task = manual ? null : computer.localTask(user.content)
     let textOnly = false,
       awaitingAnalysis = false
@@ -618,6 +638,7 @@ else {
       profileFile = path.join(dir, 'servers.json')
       historyStore = createHistory(dir)
       studio = startStudio(dir)
+      web = createWebSession({ dir, accounts, ask, shell, clipboard, emit })
       profiles = load(profileFile, [])
       Menu.setApplicationMenu(null)
       session.defaultSession.setPermissionRequestHandler((wc, perm, cb) =>
@@ -643,6 +664,7 @@ else {
       win.webContents.on('will-navigate', (e) => e.preventDefault())
       function resetRenderer() {
         rendererLoaded = false
+        web.stop()
         pendingClose?.finish('Окно закрылось до завершения сохранения')
         stop()
       }
@@ -655,6 +677,7 @@ else {
         event.preventDefault()
         if (closing) return
         closing = true
+        web.stop()
         win.setEnabled(false)
         stop()
         try {
@@ -680,6 +703,7 @@ else {
         win?.close()
       })
       win.on('closed', () => {
+        web.stop()
         stop()
         win = null
         if (restartOnClose) app.relaunch()

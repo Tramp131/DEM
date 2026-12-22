@@ -1,0 +1,30 @@
+'use strict'
+const {test}=require('node:test')
+const assert=require('node:assert/strict')
+const fs=require('node:fs')
+const os=require('node:os')
+const path=require('node:path')
+const { exportExtension, files }=require('../web-install')
+
+test('a complete, reusable extension is available without broad host or tabs access',async t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'dem-addon-'))
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}))
+  const folder=await exportExtension(dir)
+  assert.equal(await exportExtension(dir),folder)
+  const manifest=JSON.parse(fs.readFileSync(path.join(folder,'manifest.json')))
+  assert.equal(manifest.manifest_version,3)
+  assert.deepEqual(manifest.permissions,['activeTab','scripting'])
+  assert.deepEqual(manifest.host_permissions,['http://127.0.0.1/*'])
+  assert.equal(manifest.content_scripts,undefined)
+  assert.ok(files.includes(manifest.action.default_popup))
+  assert.ok(files.includes(manifest.background.service_worker))
+  const bundled=require('../scripts/bundle-lib').list()
+  for (const file of files) {
+    assert.ok(bundled.includes(file))
+    assert.ok(fs.readFileSync(path.join(__dirname,'..',file)).equals(fs.readFileSync(path.join(folder,file))))
+  }
+  fs.writeFileSync(path.join(folder,'web-dom.js'),'changed')
+  const replacement=await exportExtension(dir)
+  assert.notEqual(replacement,folder)
+  assert.equal(fs.readFileSync(path.join(folder,'web-dom.js'),'utf8'),'changed')
+})

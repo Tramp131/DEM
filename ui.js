@@ -37,11 +37,19 @@ const activeRole = () =>
   demRoles.resolve(state, current()?.roleId ?? state.draftRoleId)
 // Send message bodies only for changed chats. Keep failed writes dirty for retry.
 const dirtyMessages = new Map()
+function storedMessage(message) {
+  if (!message.webTransient) return message
+  return {
+    role: message.role,
+    localOnly: true,
+    text: message.role === 'user' ? 'Запрос в браузере' : 'Содержимое вкладки не сохранено.',
+  }
+}
 async function persist(changed = []) {
   for (const chat of changed) dirtyMessages.set(chat.id, Symbol())
   const sent = new Map(dirtyMessages)
   const chats = state.chats.map(({ messages, ...meta }) =>
-    sent.has(meta.id) ? { ...meta, messages } : meta,
+    sent.has(meta.id) ? { ...meta, messages: messages.map(storedMessage) } : meta,
   )
   await dem.persist({ ...state, chats })
   for (const [id, revision] of sent)
@@ -497,7 +505,7 @@ function importMedia(event) {
   const files = Array.from(transfer.files)
   if (event.type === 'paste' && !files.some(f => /^image\//.test(f.type) || /\.pptx$/i.test(f.name))) return
   event.preventDefault()
-  if (dialog.open || locked()) return
+  if (dialog.open || $('#webPanel').open || locked()) return
   const inStudio = $('#dem-studio-dialog')?.open
   if (files.length + (inStudio ? 0 : pending.length) > 8) return notify('Выберите до 8 файлов')
   let total = 0
@@ -756,6 +764,7 @@ async function prepareClose(id) {
 dem.onUpdate((d) => {
   if (d.prepareClose) return prepareClose(d.prepareClose)
   if (d.terminal) return terminalEvent(d.terminal)
+  if (d.web) browserPanel.reflect(d.web, d.pairWeb)
   if (!stream) return
   if (d.review) return review(d.review)
   if (d.text) {
@@ -823,7 +832,6 @@ function send(fromTerminal = false) {
 async function submitMessage(fromTerminal) {
   if (running || submitting) return notify('Дождитесь завершения команды')
   const p = server()
-  if (!p) return settings()
   const terminalCommand = fromTerminal ? line.value : undefined
   if (fromTerminal && !terminalCommand.trim()) {
     line.focus()
@@ -833,12 +841,20 @@ async function submitMessage(fromTerminal) {
     ? 'Проанализируй результат команды из терминала и объясни возможные ошибки.'
     : input.value.trim()
   if (!text && !pending.length) return
-  let intent
-  try { if (!fromTerminal) intent = studioIntent(text, pending) }
-  catch (e) { return notify(e.message) }
+  if (!fromTerminal && /(?:^|[^\w-])\d{5}\.[\w-]{43}(?![\w-])/u.test(text))
+    return notify('Код подключения вставляйте только в расширение DEM на нужной вкладке.')
+  let intent, web
+  try {
+    if (!fromTerminal) {
+      if (!pending.length || /^\/web(?:\s|$)/i.test(text)) web = webIntent(text)
+      if (web && pending.length) throw Error('Уберите вложения перед работой с браузером')
+      if (!web) intent = studioIntent(text, pending)
+    }
+  } catch (e) { return notify(e.message) }
+  if (!p && (!web || web.analyze)) return settings()
   let c = current()
   if (
-    !intent && c &&
+    !intent && !web && c && c.messages.some(m => !m.localOnly) &&
     c.route !== route(p) &&
     !confirm(
       'Сменилось подключение. Отправить историю и вложения этого чата в «' +
@@ -856,20 +872,21 @@ async function submitMessage(fromTerminal) {
     role: 'user',
     text: text || 'Изучи вложения',
     files: fromTerminal ? [] : pending,
-    ...(fromTerminal || intent ? { localOnly: true } : {}),
+    ...(fromTerminal || intent || web ? { localOnly: true } : {}),
+    ...(web ? { webTransient: true } : {}),
   }
   closeRolePicker()
   const role = activeRole()
   if (!c)
     c = {
       id: uid(),
-      title: (text || pending[0].name).slice(0, 65),
+      title: web ? 'Браузер' : (text || pending[0].name).slice(0, 65),
       roleId: role.id,
       messages: [],
     }
   state.chats = [c, ...state.chats.filter((x) => x !== c)]
   state.current = c.id
-  if (!intent || !c.route) c.route = route(p)
+  if (p && ((!web && !intent) || !c.route)) c.route = route(p)
   c.messages.push(u)
   const history = c.messages
     // Keep unsent messages and attachments from previous versions private.
@@ -879,10 +896,11 @@ async function submitMessage(fromTerminal) {
     role: 'assistant',
     name: 'DEM',
     roleName: role.name,
-    model: modelName(p, state.model),
+    model: web && !web.analyze ? 'Браузер' : modelName(p, state.model),
     text: '',
     steps: [],
   }
+  if (web) m.webTransient = m.localOnly = true
   if (intent) {
     m.localOnly = true
     const specialist = intent.mode === 'image' ? state.studio?.generate :
@@ -918,6 +936,16 @@ async function submitMessage(fromTerminal) {
       }
       return
     }
+    if (web) {
+      const result = await dem.chat({
+        id: p?.id, model: state.model, webRequest: true,
+        history: [{ role: 'user', content: text }],
+      })
+      if (result.profiles) await syncProfiles(result.profiles)
+      m.text = result.text
+      if (!result.done) throw Error(result.error)
+      return
+    }
     const result = await dem.chat({
       id: p.id,
       model: state.model,
@@ -939,7 +967,7 @@ async function submitMessage(fromTerminal) {
   } catch (err) {
     m.error = err.message
     verified = ''
-    if (enabled && /tools|function calling|инструмент/i.test(m.error))
+    if (!web && enabled && /tools|function calling|инструмент/i.test(m.error))
       m.error += ' Если модель не поддерживает инструменты, отключите «Проект».'
   } finally {
     clearTimeout(stream.timer)
@@ -950,7 +978,7 @@ async function submitMessage(fromTerminal) {
     el.querySelector('.actions').hidden = !m.text
     busy = false
     update()
-    if (enabled) tree(folder, folderOffset)
+    if (enabled && !web) tree(folder, folderOffset)
     await persist([c])
   }
 }
@@ -1125,6 +1153,7 @@ async function boot() {
   click('#mode', toggleMode)
   click('#attach', () => attachFiles(() => dem.pick()))
   if (typeof dem.studio === 'function') window.demStudio.init()
+  browserPanel.init()
   click('#studio', () => {
     if (!locked()) return window.demStudio.open(pending.filter(f => f.kind))
   })
@@ -1165,7 +1194,7 @@ async function boot() {
     }
   }
   document.addEventListener('keydown', (e) => {
-    if (dialog.open || $('#dem-studio-dialog')?.open) return
+    if (dialog.open || $('#webPanel').open || $('#dem-studio-dialog')?.open) return
     if (e.key === 'Escape' && closeRolePicker(true)) {
       e.preventDefault()
       return

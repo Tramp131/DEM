@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DEM · Браузер</title>
+  <link rel="stylesheet" href="web-popup.css">
+  <script defer src="web-popup.js"></script>
+</head>
+<body>
+  <header>
+    <h1>DEM <span>Браузер</span></h1>
+    <p id="status" class="status" data-state="off" role="status">Проверка…</p>
+  </header>
+  <section class="site" aria-label="Выбранная вкладка">
+    <div class="label">Выбранный сайт</div>
+    <p id="site">—</p>
+  </section>
+  <form id="pairing" hidden>
+    <p class="hint">В DEM нажмите «Браузер», получите код подключения и вставьте его сюда.</p>
+    <label for="code">Код подключения</label>
+    <input id="code" type="password" placeholder="Вставьте код из DEM" autocomplete="off" autocapitalize="off" spellcheck="false" required maxlength="64">
+    <button id="connect" type="submit">Подключить вкладку</button>
+  </form>
+  <button id="disconnect" type="button" class="secondary" hidden>Отключить доступ</button>
+  <p id="error" class="error" role="alert" hidden></p>
+  <p class="note">Доступ действует для этой вкладки и её сайта. Отключить его можно здесь или в DEM.</p>
+</body>
+</html>
