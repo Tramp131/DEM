@@ -138,6 +138,10 @@ function field(id, label, value = '', placeholder = '', type = 'text') {
   )
 }
 function locked() {
+  if (aliceSaving) {
+    notify('Дождитесь сохранения настройки Алисы')
+    return true
+  }
   if (importing) {
     notify('Дождитесь загрузки вложения')
     return true
@@ -274,17 +278,21 @@ function memory() {
   })
 }
 function update() {
-  const p = server(),
+  const p = effectiveServer(),
+    prefs = alicePrefs(),
+    directAlice = !p && prefs.mode === 'free',
     empty = !current(),
     roleLabel = 'DEM · ' + activeRole().name
+  syncAliceQuick(prefs)
   document.body.classList.toggle('connected', !!p && verified === p.id)
   $('#model span').textContent = p
-    ? modelName(p, state.model)
-    : 'Выбрать модель'
-  $('#model').title = p ? p.name + ' · ' + p.url : 'Подключить сервер'
+    ? modelName(p, effectiveModel(p))
+    : directAlice ? aliceWindowLabel : 'Выбрать модель'
+  $('#model').title = p ? p.name + ' · ' + p.url
+    : directAlice ? aliceWindowLabel + ' · ' + aliceWindowUrl : 'Подключить сервер'
   $('#host').innerHTML = p
     ? esc(p.name) + '<small>' + esc(new URL(p.url).host) + '</small>'
-    : 'Подключить модель'
+    : directAlice ? esc(aliceWindowLabel) + '<small>' + esc(aliceWindowUrl) + '</small>' : 'Подключить модель'
   $('#sidebar-role').textContent = roleLabel
   $('#composer-role').textContent = roleLabel
   $('#agent').title = roleLabel + ' · Выбрать роль'
@@ -293,7 +301,7 @@ function update() {
   $('#export').disabled = empty
   $('#subtitle').textContent = p
     ? 'Выберите задачу или напишите свой запрос'
-    : 'Подключите Ollama или выберите облачную модель'
+    : directAlice ? 'Напишите вопрос для бесплатного чата Алисы' : 'Подключите Ollama или выберите облачную модель'
   const cards = [
     p
       ? [
@@ -355,6 +363,7 @@ function update() {
     click('#planUsage', () => dem.browser('usage'))
   }
   $('#runCommand').disabled = busy || running || submitting
+  searchNotice()
   $('#send').innerHTML = icon(busy ? 'square' : 'arrow-up')
   $('#runAndAnalyze').disabled = busy || running || submitting
   $('#send').title = busy ? 'Остановить' : 'Отправить'
@@ -444,6 +453,25 @@ function prefill(s) {
 function resize() {
   input.style.height = 'auto'
   input.style.height = Math.min(185, input.scrollHeight) + 'px'
+  searchNotice()
+}
+function searchNotice() {
+  const notice = $('#searchNotice')
+  let web
+  const text = input.value.trim()
+  try { web = webIntent(text) } catch { /* Invalid drafts are checked on send. */ }
+  const p = effectiveServer()
+  coachNotice(p, text, web)
+  notice.hidden = !web?.autoSearch || (!p && alicePrefs().mode === 'free')
+  if (notice.hidden) return
+  if (!p) {
+    notice.textContent = 'Для поиска в Яндексе сначала выберите модель в настройках.'
+    return
+  }
+  const recipient = [p.name, effectiveModel(p), new URL(p.url).host].filter(Boolean).join(' · ')
+  notice.textContent = pending.length
+    ? 'Уберите вложения перед поиском в Яндексе. Файлы не отправлены.'
+    : 'Яндекс получит запрос, а ' + recipient + ' — запрос и выдачу. Без подтверждения.'
 }
 function studioButton(item, host) {
   const button = document.createElement('button')
@@ -469,6 +497,7 @@ function attachments() {
     row.append(remove)
     host.append(row)
   })
+  searchNotice()
 }
 function add(files) {
   if (
@@ -488,6 +517,7 @@ async function attachFiles(read) {
   if (locked()) return
   const draft = pending
   importing = true
+  syncAliceQuickLock()
   $('#send').disabled = true
   $('#attach').disabled = true
   try {
@@ -495,6 +525,7 @@ async function attachFiles(read) {
     if (pending === draft) add(files)
   } finally {
     importing = false
+    syncAliceQuickLock()
     $('#send').disabled = false
     $('#attach').disabled = false
   }
@@ -589,7 +620,7 @@ async function tree(rel, offset = 0, page) {
 }
 async function toggleMode() {
   if (locked()) return
-  if (!server()) return settings()
+  if (!effectiveServer()) return settings()
   if (enabled) {
     enabled = false
     update()
@@ -600,7 +631,7 @@ async function toggleMode() {
     project &&
     confirm(
       'Разрешить модели на ' +
-        server().url +
+        effectiveServer().url +
         ' запрашивать список и содержимое файлов в ' +
         project +
         '?\n\nНе выбирайте папки с секретами. Запись и запуск команд в терминале требуют отдельных подтверждений. Для обычного чата с вложениями нажмите «Отмена».',
@@ -654,6 +685,20 @@ async function copy(s) {
 }
 const messageRole = (m) =>
   m.roleName || demRoles.resolve(state, demRoles.defaultId).name
+function renderAlicePrompt(el, m) {
+  if (typeof m.alicePrompt !== 'string' || !m.alicePrompt) return
+  const slot = el.querySelector('.alice-prompt-slot')
+  if (slot.children.length) return // Keep the user's open state during streaming.
+  const details = document.createElement('details'),
+    summary = document.createElement('summary'),
+    content = document.createElement('div')
+  details.className = 'alice-prompt'
+  summary.textContent = 'Промпт Алисы'
+  content.className = 'alice-prompt-text'
+  content.textContent = m.alicePrompt
+  details.append(summary, content)
+  slot.append(details)
+}
 function message(m) {
   const el = document.createElement('article')
   el.className = 'msg ' + m.role
@@ -672,13 +717,14 @@ function message(m) {
       esc(messageRole(m)) +
       '</span><small>' +
       esc(m.model) +
-      '</small></div><div class="steps"></div><div class="markdown"></div><div class="status"></div><div class="error"></div><div class="actions"><button>' +
+      '</small></div><div class="steps"></div><div class="alice-prompt-slot"></div><div class="markdown"></div><div class="status"></div><div class="error"></div><div class="actions"><button>' +
       icon('copy') +
       'Копировать</button><button>' +
       icon('download') +
       'Сохранить</button></div>'
     el.querySelector('.steps').textContent = m.steps?.join('\n') || ''
     el.querySelector('.error').textContent = m.error || ''
+    renderAlicePrompt(el, m)
     markdown(el.querySelector('.markdown'), m.text)
     el.querySelector('.actions').hidden = !m.text
     el.querySelector('.actions button').onclick = () => copy(m.text)
@@ -706,6 +752,7 @@ function repaint(final = false) {
     follow = s.scrollHeight - s.scrollTop - s.clientHeight < 110
   el.querySelector('.steps').textContent = m.steps.join('\n')
   el.querySelector('.status').textContent = status
+  renderAlicePrompt(el, m)
   const body = el.querySelector('.markdown')
   body.classList.toggle('streaming', !final)
   if (final) markdown(body, m.text)
@@ -767,6 +814,7 @@ dem.onUpdate((d) => {
   if (d.web) browserPanel.reflect(d.web, d.pairWeb)
   if (!stream) return
   if (d.review) return review(d.review)
+  if (d.alicePrompt) stream.m.alicePrompt = d.alicePrompt
   if (d.text) {
     stream.m.text += d.text
     stream.status = ''
@@ -830,8 +878,10 @@ function send(fromTerminal = false) {
   return activeSend
 }
 async function submitMessage(fromTerminal) {
+  if (aliceSaving) return notify('Дождитесь сохранения настройки Алисы')
   if (running || submitting) return notify('Дождитесь завершения команды')
-  const p = server()
+  const p = effectiveServer()
+  const model = effectiveModel(p)
   const terminalCommand = fromTerminal ? line.value : undefined
   if (fromTerminal && !terminalCommand.trim()) {
     line.focus()
@@ -846,15 +896,21 @@ async function submitMessage(fromTerminal) {
   let intent, web
   try {
     if (!fromTerminal) {
-      if (!pending.length || /^\/web(?:\s|$)/i.test(text)) web = webIntent(text)
+      const browserIntent = webIntent(text)
+      if (browserIntent?.autoSearch && pending.length) throw Error('Уберите вложения перед поиском в Яндексе')
+      if (!pending.length || /^\/web(?:\s|$)/i.test(text)) web = browserIntent
       if (web && pending.length) throw Error('Уберите вложения перед работой с браузером')
       if (!web) intent = studioIntent(text, pending)
     }
   } catch (e) { return notify(e.message) }
-  if (!p && (!web || web.analyze)) return settings()
+  const coach = !fromTerminal && !intent && !enabled && !pending.length &&
+    (!web || (!p && web.autoSearch)) && coachRoute(p, alicePrefs())
+  const directAlice = !!coach?.direct
+  if (directAlice) web = null
+  if (!p && !directAlice && (!web || web.analyze)) return settings()
   let c = current()
   if (
-    !intent && !web && c && c.messages.some(m => !m.localOnly) &&
+    !directAlice && !intent && !web && c && c.messages.some(m => !m.localOnly) &&
     c.route !== route(p) &&
     !confirm(
       'Сменилось подключение. Отправить историю и вложения этого чата в «' +
@@ -862,7 +918,7 @@ async function submitMessage(fromTerminal) {
         '» (' +
         p.url +
         ', ' +
-        state.model +
+        model +
         ')' +
         '? Для отдельного диалога нажмите «Отмена» и создайте новый чат.',
     )
@@ -872,8 +928,9 @@ async function submitMessage(fromTerminal) {
     role: 'user',
     text: text || 'Изучи вложения',
     files: fromTerminal ? [] : pending,
-    ...(fromTerminal || intent || web ? { localOnly: true } : {}),
+    ...(fromTerminal || intent || web || coach ? { localOnly: true } : {}),
     ...(web ? { webTransient: true } : {}),
+    ...(directAlice ? { aliceWindow:true } : {}),
   }
   closeRolePicker()
   const role = activeRole()
@@ -896,10 +953,12 @@ async function submitMessage(fromTerminal) {
     role: 'assistant',
     name: 'DEM',
     roleName: role.name,
-    model: web && !web.analyze ? 'Браузер' : modelName(p, state.model),
+    model: directAlice ? aliceWindowLabel : web && !web.analyze ? 'Браузер' : modelName(p, model),
     text: '',
     steps: [],
   }
+  if (coach) m.localOnly = true
+  if (directAlice) m.aliceWindow = true
   if (web) m.webTransient = m.localOnly = true
   if (intent) {
     m.localOnly = true
@@ -926,7 +985,7 @@ async function submitMessage(fromTerminal) {
     if (stream.cancelled) throw Error('Остановлено')
     if (intent) {
       const result = await dem.studio({
-        action: 'chat', ...intent, profile: p.id, model: state.model,
+        action: 'chat', ...intent, profile: p.id, model,
         vision: state.studio?.vision, generate: state.studio?.generate,
       })
       m.text = result.text
@@ -938,7 +997,7 @@ async function submitMessage(fromTerminal) {
     }
     if (web) {
       const result = await dem.chat({
-        id: p?.id, model: state.model, webRequest: true,
+        id: p?.id, model, webRequest: true,
         history: [{ role: 'user', content: text }],
       })
       if (result.profiles) await syncProfiles(result.profiles)
@@ -946,9 +1005,38 @@ async function submitMessage(fromTerminal) {
       if (!result.done) throw Error(result.error)
       return
     }
+    let advice
+    if (coach) {
+      stream.status = directAlice ? 'Жду ответ Алисы…' : 'Готовлю подсказку…'
+      repaint()
+      let prepared
+      try {
+        prepared = await prepareTurn(coach, text)
+      } catch (err) {
+        u.localOnly = m.localOnly = true
+        if (!input.value) prefill(text)
+        if (!stream.cancelled) throw err
+        prepared = { cancelled:true }
+      }
+      if (stream.cancelled || prepared.cancelled) {
+        u.localOnly = m.localOnly = true
+        m.error = 'Остановлено'
+        if (!input.value) prefill(text)
+        return
+      }
+      if (directAlice) {
+        m.text = prepared.reply
+        return
+      }
+      delete u.localOnly
+      delete m.localOnly
+      advice = prepared.advice
+      stream.status = 'Ожидание ответа…'
+      repaint()
+    }
     const result = await dem.chat({
-      id: p.id,
-      model: state.model,
+      id: p.id, model,
+      ...(advice ? { advice } : {}),
       history,
       system:
         demRoles.system(role) +
@@ -959,6 +1047,7 @@ async function submitMessage(fromTerminal) {
     if (result.profiles) await syncProfiles(result.profiles)
     m.text = result.text
     m.steps = result.steps
+    if (advice && result.alicePrompt) m.alicePrompt = result.alicePrompt
     if (result.done) {
       if (fromTerminal) u.localOnly = false
       verified = p.id
@@ -1044,6 +1133,7 @@ function terminalEvent(d) {
     running = false
     logLine(d.summary, d.code === 0 && !d.stopped ? 'result' : 'result error')
   }
+  syncAliceQuickLock()
   $('#termStop').disabled = !running
   $('#runAndAnalyze').disabled = busy || running || submitting
   $('#runCommand').disabled = busy || running || submitting
@@ -1056,6 +1146,7 @@ function sizeLine() {
 async function submitCommand() {
   if (running || submitting || locked() || !line.value.trim()) return
   submitting = true
+  syncAliceQuickLock()
   $('#runAndAnalyze').disabled = true
   $('#runCommand').disabled = true
   try {
@@ -1063,6 +1154,7 @@ async function submitCommand() {
     if (project) tree(folder, folderOffset)
   } finally {
     submitting = false
+    syncAliceQuickLock()
     $('#runAndAnalyze').disabled = running
     $('#runCommand').disabled = running
     line.focus()
@@ -1143,6 +1235,7 @@ async function boot() {
   })
   click('#bottom', settings)
   click('#connections', settings)
+  $('#aliceQuick').onchange = toggleAliceQuick
   click('#model', chooseModel)
   click('#memory', memory)
   setupRolePicker()

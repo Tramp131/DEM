@@ -26,7 +26,8 @@ function settings() {
           ? 'Нет доступа к плану'
           : p.signedOut
             ? 'Выполнен выход'
-            : (p.auth === 'chatgpt' ? 'План ChatGPT' : new URL(p.url).host) +
+            : (p.preset === 'alice' ? 'Платный API · ' + p.folderId :
+                p.auth === 'chatgpt' ? 'План ChatGPT' : new URL(p.url).host) +
               ' · ' +
               p.models.length +
               ' мод.',
@@ -66,7 +67,9 @@ function settings() {
       icon('server') +
       'Ollama</button><button id="customApi">' +
       icon('plug-zap') +
-      'Свой API</button></div>' +
+      'Свой API</button><button id="alicePro" title="Платный API Yandex Cloud">' +
+      icon('sparkles') +
+      'Алиса AI Pro</button></div>' +
       '<div class="gateway"><div><strong>Один вход для пяти семейств</strong><small>Запросы пройдут через OpenRouter. Оплата с отдельного баланса OpenRouter.</small></div><button id="routerLogin" class="primary">Войти в OpenRouter ↗</button></div>' +
       '<div class="section-title">Напрямую у провайдера</div>' +
       services +
@@ -77,7 +80,8 @@ function settings() {
     (el, i) =>
       (el.onclick = () => {
         const p = profiles[i]
-        if (p.auth) manageAccount(p)
+        if (p.preset === 'alice') editAlicePro(p)
+        else if (p.auth) manageAccount(p)
         else editServer(p)
       }),
   )
@@ -91,6 +95,7 @@ function settings() {
       model: '',
     }),
   )
+  click('#alicePro', () => editAlicePro())
   click('#routerLogin', () => signIn('router'))
   click('#chatgptLogin', () => signIn('chatgpt'))
   $$('.provider').forEach((el, i) => {
@@ -112,10 +117,81 @@ function settings() {
     }
   })
 }
+function editAlicePro(p) {
+  if (locked()) return
+  const preferred = p?.id === state.server ? state.model : p?.model
+  popup(
+    'Алиса AI Pro',
+    '<section id="aliceProView"><button id="back" class="subtle">' +
+      icon('arrow-left') + 'Все подключения</button>' +
+      '<div class="note">Платный API Yandex Cloud. Запросы к моделям оплачиваются по тарифам AI Studio. Сохранение выполняется без запросов к модели.</div>' +
+      '<button id="aliceConsole" class="entry">Открыть AI Studio ↗</button>' +
+      field('aliceFolderId', 'Идентификатор каталога (Folder ID)', p?.folderId || '', 'b1g…') +
+      '<small class="fineprint">Скопируйте идентификатор рядом с названием каталога в AI Studio.</small>' +
+      field('aliceKey', 'Секретный API-ключ', '', p?.hasKey ? 'Сохранён · введите новый для замены' : 'Введите API-ключ', 'password') +
+      '<small class="fineprint">Нужна секретная часть API-ключа с доступом к генерации текста.</small>' +
+      '<label for="aliceModel">Модель</label><select id="aliceModel">' +
+      '<option value="aliceai-llm">Алиса AI Pro</option>' +
+      '<option value="aliceai-llm-flash">Алиса AI Flash</option></select>' +
+      end('Сохранить', p ? '<button class="danger" id="aliceDelete">Удалить</button>' : '') +
+      '</section>',
+  )
+  dialog.scrollTop = 0
+  const folder = $('#aliceFolderId'), key = $('#aliceKey'), model = $('#aliceModel'),
+    save = $('#ok'), remove = $('#aliceDelete')
+  model.value = preferred?.split('/').pop() === 'aliceai-llm-flash'
+    ? 'aliceai-llm-flash' : 'aliceai-llm'
+  click('#back', () => {
+    key.value = ''
+    settings()
+  })
+  click('#aliceConsole', () => dem.browser('alice'))
+  if (remove) click('#aliceDelete', async () => {
+    if (save.disabled) return
+    save.disabled = remove.disabled = true
+    try {
+      await removeProfile(p)
+    } catch (e) {
+      notify(e.message)
+    } finally {
+      save.disabled = remove.disabled = false
+    }
+  })
+  click('#ok', async () => {
+    if (save.disabled) return
+    const folderId = folder.value.trim(), entered = key.value.trim()
+    save.disabled = true
+    if (remove) remove.disabled = true
+    try {
+      if (!folderId) throw Error('Укажите идентификатор каталога Yandex Cloud')
+      if (!entered && (!p?.hasKey || folderId !== p.folderId))
+        throw Error('Введите ключ API для этого каталога')
+      const next = await dem.store({
+        id: p?.id, preset: 'alice', folderId, key: entered, model: model.value,
+      })
+      key.value = ''
+      if (!save.isConnected || !dialog.open) {
+        await syncProfiles(next)
+        return
+      }
+      profiles = next
+      verified = ''
+      await selectModel(profiles[0], profiles[0].model)
+    } catch (e) {
+      if (save.isConnected && dialog.open) feedback(e.message, true)
+      else notify(e.message)
+    } finally {
+      save.disabled = false
+      if (remove) remove.disabled = false
+    }
+  })
+  dialog.addEventListener('close', () => { key.value = '' }, { once: true })
+}
 async function selectModel(p, model) {
-  state.server = p.id
-  state.model = model
+  state.server = p?.id ?? null
+  state.model = p ? model : null
   enabled = false
+  if (!p) verified = ''
   dialog.close()
   update()
   await persist()
@@ -139,6 +215,7 @@ async function removeProfile(p, signOut = false) {
     state.server = null
     state.model = null
     enabled = false
+    verified = ''
   }
   dialog.close()
   update()
@@ -496,10 +573,11 @@ function editServer(
 function chooseModel(filter) {
   if (locked()) return
   if (typeof filter !== 'string') filter = ''
+  const directAlice = alicePrefs().mode === 'free'
   const items = profiles
     .filter((p) => !p.signedOut)
     .flatMap((p) => p.models.map((m) => ({ p, m })))
-  if (!items.length) return settings()
+  if (!items.length && !directAlice) return settings()
   const hasRouter = items.some((x) => x.p.auth === 'router')
   popup(
     'Выбор модели',
@@ -508,7 +586,8 @@ function chooseModel(filter) {
         .filter((p) => !p.signedOut)
         .map(
           (p) =>
-            '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>',
+            '<option value="' + esc(p.id) + '">' +
+            esc(p.name + (p.preset === 'alice' ? ' · ' + p.folderId : '')) + '</option>',
         )
         .join('') +
       '</select>' +
@@ -530,7 +609,7 @@ function chooseModel(filter) {
       end('Подключения'),
   )
   $('#filterServer').value =
-    filter || (!filter && server()?.auth === 'router' ? state.server : '')
+    filter || (!directAlice && server()?.auth === 'router' ? state.server : '')
   function redraw() {
     const term = $('#filterModels').value.toLowerCase().trim(),
       id = $('#filterServer').value
@@ -543,15 +622,18 @@ function chooseModel(filter) {
         (!family || m.startsWith(family)) &&
         (modelName(p, m) + ' ' + p.name + ' ' + m).toLowerCase().includes(term),
     )
+    if (directAlice && !id && (aliceWindowLabel + ' фоновый режим ' + aliceWindowUrl).toLowerCase().includes(term))
+      result.unshift({ p:null, m:null })
     $('#modelResults').innerHTML =
       result
-        .map(({ p, m }) =>
+        .map(({ p, m }) => p ?
           entry(
             p.type === 'ollama' ? 'server' : 'cloud',
             modelName(p, m),
-            p.name + ' · ' + new URL(p.url).host,
+            (p.preset === 'alice' ? 'Платный API · ' + p.folderId : p.name) +
+              ' · ' + new URL(p.url).host,
             p.id === state.server && m === state.model,
-          ),
+          ) : entry('sparkles', aliceWindowLabel, 'Фоновый режим · ' + aliceWindowUrl, !effectiveServer()),
         )
         .join('') || '<div class="note">Подходящих моделей нет</div>'
     $$('#modelResults .entry').forEach(

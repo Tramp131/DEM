@@ -27,7 +27,10 @@ function fixture(initial = [], options = {}) {
   const writes = []
   const safeStorage = {
     isEncryptionAvailable: () => options.storageAvailable ?? true,
-    encryptString: (value) => Buffer.from('mock-storage:' + value),
+    encryptString: (value) => {
+      if (options.storageError) throw Error('Storage error: ' + value)
+      return Buffer.from('mock-storage:' + value)
+    },
     decryptString: (bytes) => {
       const value = bytes.toString()
       assert.match(value, /^mock-storage:/)
@@ -562,4 +565,165 @@ test('same ChatGPT identity keeps its catalog if the successful response body di
   assert.ok(result.error)
   assert.deepEqual(result.profiles[0].models, ['selected'])
   assert.equal(result.profiles[0].model, 'selected')
+})
+
+const aliceFolder = 'b1g-test-folder'
+const aliceDraft = {
+  preset: 'alice',
+  folderId: aliceFolder,
+  key: fakeKey,
+  model: 'aliceai-llm-flash',
+}
+const aliceUrl = 'https://ai.api.cloud.yandex.net/v1'
+const aliceModels = [
+  'gpt://b1g-test-folder/aliceai-llm-flash',
+  'gpt://b1g-test-folder/aliceai-llm',
+]
+
+test('Alice saves its direct endpoint, both documented model URIs and an encrypted key', async (t) => {
+  const { accounts, saved, credential } = fixture()
+  const calls = fetchFixture(t, () => assert.fail('Alice uses a local catalog'))
+  const data = {
+    ...aliceDraft,
+    folderId: '  ' + aliceFolder + '  ',
+    key: '  ' + fakeKey + '  ',
+    type: 'ollama',
+    name: 'Untrusted name',
+    url: 'https://other.example/v1',
+    models: ['untrusted-model'],
+  }
+  assert.deepEqual(await accounts.probe(data), aliceModels)
+  const [profile] = accounts.store(data)
+  assert.deepEqual(
+    { type: profile.type, preset: profile.preset, name: profile.name,
+      url: profile.url, folderId: profile.folderId, model: profile.model, models: profile.models },
+    { type: 'openai', preset: 'alice', name: 'Алиса AI Pro', url: aliceUrl,
+      folderId: aliceFolder, model: aliceModels[0], models: aliceModels },
+  )
+  assert.equal(profile.hasKey, true)
+  assert.equal(profile.key, undefined)
+  assert.equal(profile.cipher, undefined)
+  assert.equal(saved()[0].key, undefined)
+  assert.deepEqual(profile.labels, { [aliceModels[0]]: 'Алиса AI Flash', [aliceModels[1]]: 'Алиса AI Pro' })
+  assert.deepEqual(saved()[0].labels, profile.labels)
+  assert.equal(saved()[0].name, 'Алиса AI Pro')
+  assert.equal(credential(saved()[0].cipher), fakeKey)
+  const active = await accounts.active(profile.id)
+  assert.equal(active.key, fakeKey)
+  assert.equal(active.folderId, aliceFolder)
+  assert.equal(active.model, aliceModels[0])
+  assert.equal(calls.length, 0)
+  assert.equal(presets.length, 5)
+})
+
+test('an existing Alice profile keeps its selected Flash model and credential with updated Pro labels', async () => {
+  const old = { id: 'old-alice', name: 'Алиса AI', preset: 'alice', type: 'openai', url: aliceUrl,
+    folderId: aliceFolder, model: aliceModels[0], models: aliceModels,
+    labels: { [aliceModels[0]]: 'Алиса AI LLM Flash', [aliceModels[1]]: 'Алиса AI LLM' },
+    cipher: Buffer.from('mock-storage:' + fakeKey).toString('base64') }
+  const { accounts, saved, writes } = fixture([old])
+  const [shown] = accounts.visible()
+  assert.equal(shown.name, 'Алиса AI Pro')
+  assert.equal(shown.labels[aliceModels[0]], 'Алиса AI Flash')
+  assert.equal(shown.labels[aliceModels[1]], 'Алиса AI Pro')
+  assert.equal(shown.model, aliceModels[0])
+  assert.equal(shown.cipher, undefined)
+  const active = await accounts.active(old.id)
+  assert.equal(active.model, aliceModels[0])
+  assert.equal(active.name, shown.name)
+  assert.deepEqual(active.labels, shown.labels)
+  assert.equal(active.key, fakeKey)
+  assert.equal(writes.length, 0)
+  const [edited] = accounts.store({ preset:'alice', id:old.id, folderId:aliceFolder, key:'' })
+  assert.equal(edited.model, aliceModels[0])
+  assert.equal(saved()[0].name, shown.name)
+  assert.deepEqual(saved()[0].labels, shown.labels)
+  assert.equal((await accounts.active(old.id)).key, fakeKey)
+})
+
+test('Alice preserves its key when changing model within the same connection', async () => {
+  const { accounts, saved } = fixture()
+  const [{ id }] = accounts.store(aliceDraft)
+  const [edited] = accounts.store({ ...aliceDraft, id, key: '', model: aliceModels[1] })
+  assert.equal(edited.id, id)
+  assert.equal(edited.model, aliceModels[1])
+  assert.deepEqual(edited.models, aliceModels)
+  assert.equal((await accounts.active(id)).key, fakeKey)
+  const unchanged = saved()
+  assert.throws(() => accounts.store({
+    ...aliceDraft, id, key: '', folderId: 'another-folder',
+  }), /ключ/i)
+  assert.deepEqual(saved(), unchanged)
+  const [updated] = accounts.store({
+    ...aliceDraft, id, key: 'replacement-fixture', folderId: 'another-folder',
+  })
+  assert.equal(updated.model, 'gpt://another-folder/aliceai-llm-flash')
+  assert.equal((await accounts.active(id)).key, 'replacement-fixture')
+})
+
+test('Alice rejects an invalid or mismatched catalog or model and cannot save without a key', () => {
+  const { accounts, writes } = fixture()
+  for (const folderId of ['', 'a/b', 'a?b', 'a\r\nb', 'https://example.test', 'a b'])
+    assert.throws(() => accounts.store({ ...aliceDraft, folderId }), /каталог/i)
+  for (const model of ['gpt://other-folder/aliceai-llm', 'gpt-test', 'aliceai-llm/other', 'aliceai-art'])
+    assert.throws(() => accounts.store({ ...aliceDraft, model }), /модел/i)
+  for (const key of ['', 'Api-Key ' + fakeKey, 'Bearer ' + fakeKey, 'a\r\nb'])
+    assert.throws(() => accounts.store({ ...aliceDraft, key }), /ключ/i)
+  assert.equal(writes.length, 0)
+  const [profile] = accounts.store({ ...aliceDraft, model: undefined })
+  assert.equal(profile.model, aliceModels[1])
+  const blocked = fixture([], { storageAvailable: false })
+  assert.throws(() => blocked.accounts.store(aliceDraft), /хранилище/i)
+  assert.equal(blocked.writes.length, 0)
+})
+
+test('Alice does not disclose the raw key or persist partial state when encryption fails', () => {
+  const { accounts, writes } = fixture([], { storageError: true })
+  assert.throws(() => accounts.store(aliceDraft), (error) => {
+    assert.match(error.message, /хранилище|зашифров/i)
+    assert.equal(error.message.includes(fakeKey), false)
+    return true
+  })
+  assert.equal(writes.length, 0)
+})
+
+test('Alice credentials cannot be transferred between the direct Alice and generic profiles', async (t) => {
+  const { accounts, saved } = fixture()
+  const calls = fetchFixture(t, () => assert.fail('must fail before networking'))
+  const [{ id: otherId }] = accounts.store({ ...draft, url: aliceUrl, key: fakeKey })
+  const [{ id }] = accounts.store(aliceDraft)
+  const unchanged = saved()
+  assert.throws(() => accounts.store({ ...draft, id, url: aliceUrl }), /подключени/i)
+  await assert.rejects(accounts.probe({ ...draft, id, url: 'https://other.example' }), /подключени/i)
+  assert.throws(() => accounts.store({ ...aliceDraft, id: otherId, key: '' }), /подключени/i)
+  assert.deepEqual(saved(), unchanged)
+  assert.equal(calls.length, 0)
+  for (const changed of [{ url: 'https://other.example' }, { type: 'anthropic' }]) {
+    const altered = fixture([{ ...saved().find((p) => p.id === id), ...changed }])
+    await assert.rejects(altered.accounts.active(id), /Алис|подключени/i)
+    assert.throws(() => altered.accounts.store({ ...aliceDraft, id, key: '' }), /Алис|ключ|подключени/i)
+  }
+})
+
+test('Alice browser options open only the fixed official destinations', () => {
+  const { accounts, opened } = fixture()
+  accounts.browser('alice')
+  accounts.browser('alice-web')
+  assert.throws(() => accounts.browser('alice-web?text=secret'), /кабинет/i)
+  assert.deepEqual(opened, [
+    'https://aistudio.yandex.ru/platform',
+    'https://alice.yandex.ru/',
+  ])
+})
+
+test('only LAN and loopback Ollama profiles are presented as local helpers', () => {
+  const {accounts}=fixture(['https://public.example.org','http://127.0.0.1:11434','http://192.168.10.2:11434'].map(url=>({type:'ollama',url})))
+  assert.deepEqual(accounts.visible().map(p=>p.helperAllowed!==false),[false,true,true])
+})
+
+test('an API key or key identifier cannot be stored as an Alice folder', () => {
+  const {accounts, writes}=fixture()
+  for (const folderId of ['aje12345678901234567','AQVN'+ 'x'.repeat(35),fakeKey])
+    assert.throws(()=>accounts.store({...aliceDraft, key:fakeKey,folderId}), /каталог/i)
+  assert.equal(writes.length,0)
 })

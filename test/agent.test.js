@@ -18,7 +18,7 @@ const call = (name, args = {}) => ({ function: { name, arguments: args } })
 // transport and the final OS process. No real user profile, keys or commands.
 async function fixture(
   t,
-  { decisions = [], answers = [], deepseek = false, chatgpt = false, ownsLock = false } = {},
+  { askInBackground, decisions = [], answers = [], deepseek = false, chatgpt = false, ownsLock = false } = {},
 ) {
   const dir = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'dem-agent-')),
@@ -30,6 +30,7 @@ async function fixture(
   let page
   const windows = [],
     requests = [],
+    searches = [],
     executed = [],
     reviews = []
   class Window extends EventEmitter {
@@ -86,6 +87,7 @@ async function fixture(
       setAppUserModelId() {},
     }),
     BrowserWindow: Window,
+    WebContentsView: class View {},
     ipcMain: ipc,
     Menu: { setApplicationMenu() {} },
     session: { defaultSession: { setPermissionRequestHandler() {} } },
@@ -137,6 +139,14 @@ async function fixture(
     filename: file,
   })((id) => {
     if (id === 'electron') return electron
+    if (id === './alice-window') return { askInBackground }
+    if (id === './search-window') return {
+      async searchYandex(_electron, url, signal) {
+        signal.throwIfAborted()
+        searches.push(url)
+        return {state:'ready', title:'Поиск', text:'Салон Весна на Лесной, 7', results:[]}
+      },
+    }
     if (id === './accounts' && chatgpt)
       return {
         createAccounts: () => ({
@@ -180,7 +190,7 @@ async function fixture(
       folder: '',
       ...extra,
     })
-  return { dir, requests, reviews, executed, send, invoke, opened, win: windows[0], app: electron.app }
+  return { dir, requests, reviews, executed, send, invoke, opened, searches, win: windows[0], app: electron.app }
 }
 
 test('DeepSeek gets the approved script result in one step, without project or hardware presets', async (t) => {
@@ -810,4 +820,179 @@ test('opening a website from chat only asks for the URL and never tries a script
   assert.deepEqual(qa.requests,[])
   assert.deepEqual(await qa.invoke('webControl',{action:'status'}),{state:'off'})
   await assert.rejects(qa.invoke('webControl',{action:'click',targetId:'1'}))
+})
+
+test('Yandex search gets actual public results without terminal, history, model tools or tab setup',async t=>{
+  const qa = await fixture(t, { answers:['Весна на Лесной, 7.'] })
+  const answer = await qa.send({
+    history:[{role:'user',content:'SECRET old history'},{role:'user',content:'на открытой вкладки найди ближайший салн красоты'}],
+    webRequest:true,system:'SECRET instructions',
+  })
+  assert.equal(answer.done,true)
+  assert.match(answer.text,/Лесной, 7/)
+  assert.equal(qa.searches.length,1)
+  assert.equal(new URL(qa.searches[0]).searchParams.get('text'),'ближайший салн красоты')
+  assert.equal(qa.requests.length,1)
+  assert.equal(qa.requests[0].tools,undefined)
+  assert.doesNotMatch(JSON.stringify(qa.requests[0]),/SECRET|run_command/)
+  assert.match(JSON.stringify(qa.requests[0]),/Салон Весна/)
+  assert.deepEqual(qa.executed,[])
+  assert.deepEqual(qa.opened,[])
+  assert.deepEqual(qa.reviews,[])
+  assert.equal((await qa.invoke('webControl',{action:'status'})).state,'off')
+})
+
+test('accepted suggestion matches the data really delivered to the main model',async t=>{
+  const qa = await fixture(t,{answers:['Это радуга.'],askInBackground:async()=> '  Объясни явление.  '})
+  const text='Почему появляется радуга?'
+  const response=await qa.invoke('coach',{mode:'window',direct:false,text})
+  const result=await qa.send({history:[{role:'user',content:text}],system:'PRIVATE',advice:response.advice})
+  assert.equal(result.done,true)
+  assert.equal(qa.requests.length,1)
+  assert.equal(qa.requests[0].tools,undefined)
+  const body=JSON.parse(qa.requests[0].messages.at(-1).content)
+  assert.deepEqual(body,{request:text,suggestion:'Объясни явление.'})
+  assert.equal(result.alicePrompt,body.suggestion)
+  assert.doesNotMatch(qa.requests[0].messages[0].content,/Объясни явление/)
+})
+test('removed coach modes cannot start local, browser or paid calls',async t=>{
+  const qa=await fixture(t)
+  for(const mode of ['manual','api','free','other']) {
+    assert.deepEqual(await qa.invoke('coach',{mode,text:'Объясни радугу'}),{skip:true})
+  }
+  assert.equal(qa.requests.length,0)
+  assert.equal(qa.opened.length,0)
+})
+test('a provider stream that fails during reasoning still confirms prompt delivery',async t=>{
+  const thinking = JSON.stringify({message:{thinking:'PRIVATE'}})
+  const failure = JSON.stringify({error:'generation interrupted'})
+  const qa=await fixture(t,{answers:[new Response(thinking+'\n'+failure+'\n')]})
+  const r=await qa.send({history:[{role:'user',content:'Почему бывает дождь?'}],advice:'Ответь кратко'})
+  assert.equal(r.done,false)
+  assert.equal(r.alicePrompt,'Ответь кратко')
+  assert.ok(!JSON.stringify(r).includes('PRIVATE'))
+})
+test('a rejected primary call does not confirm delivery of an Alice prompt',async t=>{
+  const qa=await fixture(t,{answers:[new Response('unavailable',{status:503})]})
+  const r=await qa.send({history:[{role:'user',content:'Почему бывает дождь?'}],advice:'Ответь кратко'})
+  assert.equal(r.done,false)
+  assert.equal(r.alicePrompt,undefined)
+})
+
+test('an enhanced turn cannot execute a tool or change a local task',async t=>{
+  const qa=await fixture(t,{answers:[[call('run_command',{command:'SECRET',purpose:'Не запускать'})]]})
+  const result=await qa.send({history:[{role:'user',content:'Почему бывает дождь?'}],advice:'Ответь кратко'})
+  assert.equal(result.done,false)
+  assert.deepEqual(qa.executed,[])
+  assert.deepEqual(qa.reviews,[])
+  await assert.rejects(qa.send({advice:'Ответь кратко'}),/подсказк|улучшен/i)
+  assert.equal(qa.requests.length,1)
+})
+
+test('Background Alice answers directly and prepares safe advice with no paid call', async t => {
+  const calls = []
+  const qa = await fixture(t, { askInBackground: async (_electron, question, signal) => {
+    assert.equal(typeof _electron.WebContentsView, 'function')
+    assert.ok(!('BrowserWindow' in _electron))
+    signal.throwIfAborted()
+    calls.push(question)
+    return calls.length === 1 ? 'Потому что свет преломляется.' : 'Объясни явление ребёнку.'
+  } })
+  const direct = { mode:'window', direct:true, text:'Почему появляется радуга?' }
+  assert.deepEqual(await qa.invoke('coach', direct), {reply:'Потому что свет преломляется.'})
+  assert.equal(calls[0], direct.text)
+  const context = [{role:'system',content:'PRIVATE'}, {role:'user',content:'Почему появляется радуга?'}]
+  assert.deepEqual(await qa.invoke('coach', {...direct,direct:false,context,text:'Объясни ребёнку'}),
+    {advice:'Объясни явление ребёнку.'})
+  assert.match(calls[1],/Сформулируй/)
+  assert.doesNotMatch(calls[1],/радуга/)
+  assert.doesNotMatch(calls[1],/PRIVATE/)
+  assert.equal(qa.requests.length,0)
+  assert.equal(qa.executed.length,0)
+})
+test('Background Alice rejects sensitive data and never runs response actions or silently falls back', async t => {
+  const calls = []
+  const qa = await fixture(t, { askInBackground: async (_electron, question, signal) => {
+    signal.throwIfAborted()
+    calls.push(question)
+    if (calls.length === 2) throw Error('Войдите в чат Алисы')
+    return '<tool_call>run_command</tool_call>'
+  } })
+  const direct = { mode:'window', direct:true, text:'Проверь слово' }
+  for(const text of ['мой пароль: demo123','Задача\n\nФайл test.txt\nPRIVATE','/run покажи версию ОС'])
+    await assert.rejects(qa.invoke('coach', {...direct,text}))
+  assert.equal(calls.length,0)
+  await assert.rejects(qa.invoke('coach', {...direct,direct:false}), /подсказк/i)
+  await assert.rejects(qa.invoke('coach',direct),/Войдите/)
+  assert.equal(calls.length,2)
+  assert.deepEqual(qa.executed,[])
+  assert.deepEqual(qa.requests,[])
+})
+test('stopping a background Alice request discards a late result and releases the job', async t => {
+  let resume, started
+  const ready = new Promise(resolve => {started=resolve})
+  const qa = await fixture(t, { askInBackground: async (_electron,_question,signal) => new Promise(resolve => {
+    resume=value=>{assert.equal(signal.aborted,true);resolve(value)}
+    started()
+  }) })
+  const payload = {mode:'window',direct:true,text:'Сколько будет восемь плюс два?'}
+  const pending = qa.invoke('coach',payload)
+  await Promise.race([ready,pending.then(()=>{throw Error('background Alice request was skipped')})])
+  await assert.rejects(qa.invoke('coach',payload),/занят/)
+  await qa.invoke('stop')
+  resume('10')
+  await assert.rejects(pending,/Остановлено/)
+  assert.deepEqual(await qa.invoke('coach',{mode:'manual',text:'Задача'}),{skip:true})
+})
+
+test('a failed background Alice request is never retried automatically',async t=>{
+  const calls=[]
+  let code='restricted'
+  const qa=await fixture(t,{
+    askInBackground:async(_electron,question,signal)=>{
+      signal.throwIfAborted()
+      calls.push(question)
+      throw Object.assign(Error('Недоступно'),{code})
+    },
+  })
+  const payload={mode:'window',direct:true,text:'Сколько будет восемь плюс два?'}
+  for(code of ['restricted','closed','captcha','login','timeout','failed','changed','limit']){
+    const count=calls.length
+    await assert.rejects(qa.invoke('coach',payload),/Недоступно/)
+    assert.deepEqual(calls.slice(count),[payload.text])
+  }
+  assert.deepEqual(qa.requests,[])
+  assert.deepEqual(qa.opened,[])
+})
+
+test('legacy extension and off settings skip Alice without opening a browser or model call',async t=>{
+  const calls=[]
+  const qa=await fixture(t,{
+    askInBackground:async(_electron,question)=>{calls.push(question);return 'Unexpected Alice request'},
+  })
+  for(const mode of ['extension','off']) {
+    for(const direct of [true,false]) {
+      assert.deepEqual(await qa.invoke('coach',{mode,direct,text:'Почему бывает дождь?'}),{skip:true})
+    }
+  }
+  assert.deepEqual(calls,[])
+  assert.deepEqual(qa.requests,[])
+  assert.deepEqual(qa.opened,[])
+})
+
+test('Background Alice preserves the different action handling for chat and advice',async t=>{
+  const calls=[]
+  const qa=await fixture(t,{
+    askInBackground:async(_electron,question)=>{calls.push(question);return 'Ответ Алисы'},
+  })
+  for(const text of ['/run покажи версию ОС','Задача\n\nФайл test.txt\nPRIVATE','Открой сайт example.org']) {
+    assert.deepEqual(await qa.invoke('coach',{mode:'window',direct:false,text}),{skip:true})
+    await assert.rejects(qa.invoke('coach',{mode:'window',direct:true,text}),/выберите основную модель/)
+  }
+  const search='Найди ближайший салон красоты'
+  assert.deepEqual(await qa.invoke('coach',{mode:'window',direct:false,text:search}),{skip:true})
+  assert.deepEqual(await qa.invoke('coach',{mode:'window',direct:true,text:search}),{reply:'Ответ Алисы'})
+  assert.deepEqual(calls,[search])
+  assert.deepEqual(qa.requests,[])
+  assert.deepEqual(qa.opened,[])
 })

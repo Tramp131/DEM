@@ -28,6 +28,7 @@ for (const op of [
   'approve',
   'stop',
   'chat',
+  'coach',
   'updateState',
   'updateCheck',
   'updateToken',

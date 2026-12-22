@@ -7,6 +7,7 @@ const browserPanel = (() => {
     const panel = $('#webPanel')
     const connected = status.state === 'connected'
     const waiting = status.state === 'waiting'
+    $('#webSearch').disabled = waiting || busy || running || submitting || importing
     $('#web').classList.toggle('active', connected)
     $('#web').title = connected ? 'Подключено · ' + status.site : 'Открытие сайтов и работа с вкладкой'
     panel.classList.toggle('connected', connected)
@@ -56,6 +57,12 @@ const browserPanel = (() => {
       return action('status')
     })
     click('#webInstall', () => action('install'))
+    click('#webSearch', () => {
+      if (awaitingTab || $('#webSearch').disabled || locked()) return
+      const draft = input.value
+      panel.close()
+      prefill(/^\/search(?:\s|$)/i.test(draft) ? draft : '/search ' + draft)
+    })
     click('#webCopy', () => action('copy'))
     click('#webStop', () => action('stop'))
     click('#webClose', close)

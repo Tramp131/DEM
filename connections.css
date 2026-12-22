@@ -18,10 +18,11 @@ dialog:has(#connectionsView) {
 }
 #connectionsView .destinations {
   gap: 10px;
+  flex-wrap: wrap;
   margin-top: 12px;
 }
 .destinations button {
-  flex: 1;
+  flex: 1 1 128px;
   background: #2c2d33;
   justify-content: center;
   color: var(--text);

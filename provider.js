@@ -2,6 +2,27 @@
 // Ollama, Claude Messages and OpenAI-compatible Chat Completions.
 const anthropicBlocks = Symbol('Anthropic message content')
 const responseLimit = 2000000
+const aliceUrl = 'https://ai.api.cloud.yandex.net/v1'
+
+function aliceModels(folderId) {
+  if (typeof folderId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(folderId))
+    throw Error('Укажите ID каталога Yandex AI Studio')
+  return ['aliceai-llm-flash', 'aliceai-llm'].map(
+    (model) => 'gpt://' + folderId + '/' + model,
+  )
+}
+
+function validateAliceProfile(p) {
+  if (p.type !== 'openai' || p.url !== aliceUrl || p.auth)
+    throw Error('Неверные настройки подключения Алисы AI')
+  if (!aliceModels(p.folderId).includes(p.model))
+    throw Error('Выберите модель Алисы AI из своего каталога')
+}
+
+function validateAliceKey(key) {
+  if (typeof key !== 'string' || !/^[!-~]+$/.test(key))
+    throw Error('Вставьте секретный API-ключ Yandex AI Studio без префикса')
+}
 
 function normalize(type, value) {
   if (!['ollama', 'openai', 'anthropic'].includes(type))
@@ -32,9 +53,17 @@ function normalize(type, value) {
   return base
 }
 async function request(p, path, body, signal) {
+  const alice = p.preset === 'alice'
+  if (alice) {
+    validateAliceProfile(p)
+    validateAliceKey(p.key)
+  }
   const url = normalize(p.type, p.url) + path
   const headers = {}
-  if (p.type === 'anthropic') {
+  if (alice) {
+    headers.Authorization = 'Api-Key ' + p.key
+    headers['OpenAI-Project'] = p.folderId
+  } else if (p.type === 'anthropic') {
     headers['anthropic-version'] = '2023-06-01'
     if (p.key) headers['x-api-key'] = p.key
   } else if (p.key) headers.Authorization = 'Bearer ' + p.key
@@ -60,29 +89,41 @@ async function request(p, path, body, signal) {
   if (!r.ok) {
     let details = ''
     try {
-      const d = (await r.json()).error
+      const payload = await r.json()
+      const d = payload.error || (alice ? payload.message : undefined)
       details = typeof d === 'string' ? d : d?.message || ''
     } catch {}
     if (typeof details !== 'string') details = ''
     if (p.key) details = details.split(p.key).join('•••')
+    const aliceErrors = {
+      401: 'Проверьте API-ключ Yandex AI Studio и его срок действия',
+      403: 'Проверьте ID каталога, права сервисного аккаунта и оплату Yandex AI Studio',
+      404: 'Проверьте ID каталога и доступность модели в Yandex AI Studio',
+      429: 'Превышена квота Yandex AI Studio',
+      503: 'Yandex AI Studio временно недоступна',
+      504: 'Yandex AI Studio не ответила вовремя',
+    }
     const failure = Error(
       'HTTP ' +
         r.status +
         ' · ' +
-        ({
-          401: 'Проверьте ключ API',
-          403: 'Доступ запрещён',
-          429: 'Превышен лимит запросов',
-        }[r.status] ||
+        ((alice && aliceErrors[r.status]) ||
+          {
+            401: 'Проверьте ключ API',
+            403: 'Доступ запрещён',
+            429: 'Превышен лимит запросов',
+          }[r.status] ||
           details.slice(0, 250) ||
-          'Проверьте тип сервера и путь API'),
+          (alice
+            ? 'Проверьте ID каталога, модель и параметры запроса'
+            : 'Проверьте тип сервера и путь API')),
     )
+    if (alice) failure.status = r.status
     if (
       body?.tools &&
       [400, 404, 422, 501].includes(r.status) &&
-      /(?:does not support|doesn't support|unsupported|not support(?:ed)?|not available for) (?:the |any )?(?:tools?|function[ _-]calling)|(?:tools?|function[ _-]calling).{0,80}(?:not (?:supported|available|allowed)|unsupported)/i.test(
-        details,
-      )
+      (/(?:does not support|doesn't support|unsupported|not support(?:ed)?|not available for) (?:the |any )?(?:tools?|function[ _-]calling)|(?:tools?|function[ _-]calling).{0,80}(?:not (?:supported|available|allowed)|unsupported)/i.test(details) ||
+        (alice && /(?:unsupported|unknown|unrecognized) parameter:\s*["'`]?tools\b/i.test(details)))
     ) {
       failure.toolsUnsupported = true
     }
@@ -128,6 +169,16 @@ async function* lines(stream) {
   }
   rest += decoder.decode()
   if (rest.trim()) yield rest
+}
+
+async function* aliceStream(stream, signal) {
+  try {
+    yield* stream
+  } catch {
+    if (signal?.aborted)
+      throw Error('Превышено время ожидания или запрос остановлен')
+    throw Error('Соединение с Yandex AI Studio прервано до конца ответа')
+  }
 }
 
 function parseEvent(raw) {
@@ -293,16 +344,19 @@ function finishReply(reply, reason, emit) {
     throw Error(
       'Нет текста в ответе. Проверьте настройки модели и длину контекста.',
     )
-  if (reason === 'length')
+  if (reason === 'length') {
+    Object.defineProperty(reply, 'truncated', { value: true })
     emit({ text: '\n\n*Ответ ограничен моделью по длине.*' })
+  }
   return reply
 }
 
-async function chat(p, messages, tools, signal, emit, requireCommand = false) {
+async function chat(p, messages, tools, signal, emit, requireCommand = false, outputSchema) {
   if (p.type === 'anthropic')
     return anthropicChat(p, messages, tools, signal, emit)
   const native = p.type === 'ollama'
   const body = { model: p.model, messages, stream: true }
+  if (native && outputSchema) body.format = outputSchema
   if (tools?.length) body.tools = tools
   if (
     p.type === 'openai' &&
@@ -337,7 +391,8 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
     thinking = '',
     metadataSize = 0,
     refused = false
-  for await (let raw of lines(r.body)) {
+  const stream = p.preset === 'alice' ? aliceStream(r.body, signal) : r.body
+  for await (let raw of lines(stream)) {
     raw = raw.trim()
     if (!raw || (!native && !raw.startsWith('data:'))) continue
     if (!native) raw = raw.slice(5).trim()
@@ -416,4 +471,12 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false) {
   if (refused) reply.refusal = true
   return finishReply(reply, reason, emit)
 }
-module.exports = { normalize, models, chat }
+module.exports = {
+  normalize,
+  models,
+  chat,
+  aliceUrl,
+  aliceModels,
+  validateAliceProfile,
+  validateAliceKey,
+}

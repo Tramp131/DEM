@@ -1,5 +1,6 @@
 'use strict'
 const api = require('./provider')
+const { localUrl } = require('./alice-prompts')
 const responses = require('./responses')
 const oauth = require('./oauth')
 const { randomUUID } = require('node:crypto')
@@ -59,6 +60,12 @@ const routes = {
   router: 'https://openrouter.ai/api/v1',
   chatgpt: 'https://api.openai.com/v1',
 }
+const browserRoutes = new Map([
+  ['alice', 'https://aistudio.yandex.ru/platform'],
+  ['alice-web', 'https://alice.yandex.ru/'],
+  ['usage', 'https://chatgpt.com/settings/usage'],
+  ['router', 'https://openrouter.ai/settings/keys'],
+])
 function catalog(ids, provider) {
   const skip =
     /safeguard|embedding|image|audio|speech|transcribe|tts|realtime|search-preview|moderation|instruct|batch|video|ocr|banana|robotics|computer-use|:preview|codex|(^|-)live(-|$)/i
@@ -90,6 +97,27 @@ function catalog(ids, provider) {
       b.localeCompare(a, 'en', { numeric: true }),
   )
 }
+function aliceCatalog(folderId) {
+  const models = api.aliceModels(folderId)
+  return {
+    name: 'Алиса AI Pro',
+    models,
+    labels: {
+      [models[0]]: 'Алиса AI Flash',
+      [models[1]]: 'Алиса AI Pro',
+    },
+  }
+}
+function visibleAlice(p) {
+  if (p.preset !== 'alice') return p
+  try {
+    api.validateAliceProfile(p)
+    return { ...p, ...aliceCatalog(p.folderId) }
+  } catch {
+    // Leave invalid saved settings visible for removal; never repair credentials here.
+    return p
+  }
+}
 function createAccounts({ safeStorage, open, read, write, getHost }) {
   let pending
   const locks = new Set()
@@ -100,8 +128,9 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
   }
   const visible = () =>
     read().map(({ cipher, ...rest }) => ({
-      ...rest,
+      ...visibleAlice(rest),
       hasKey: !!cipher && !rest.signedOut,
+      ...(rest.type === 'ollama' && !localUrl(rest.url) ? { helperAllowed:false } : {}),
     }))
   function commit(p) {
     write([p, ...read().filter((x) => x.id !== p.id)])
@@ -110,7 +139,11 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
   function encrypt(value) {
     if (!safeStorage.isEncryptionAvailable())
       throw Error('Защищённое хранилище недоступно')
-    return safeStorage.encryptString(value).toString('base64')
+    try {
+      return safeStorage.encryptString(value).toString('base64')
+    } catch {
+      throw Error('Не удалось сохранить секрет в защищённом хранилище')
+    }
   }
   function secret(p) {
     if (!p?.cipher) return ''
@@ -120,10 +153,44 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
       throw Error('Не удалось открыть ключ. Подключитесь заново.')
     }
   }
+  function aliceDraft(d, old) {
+    if (old) api.validateAliceProfile(old)
+    const folderId = typeof d.folderId === 'string' ? d.folderId.trim() : ''
+    // Folder IDs become part of the visible model URI and must never contain a key.
+    if (folderId && (folderId === d.key?.trim() || /^(?:AQVN|YCA[A-Za-z0-9_-]{20,}|aje[a-z0-9]{17}$)/i.test(folderId)))
+      throw Error('Скопируйте ID каталога в AI Studio отдельно от ключа и его ID')
+    const details = aliceCatalog(folderId)
+    const { models } = details
+    const chosen = typeof d.model === 'string' ? d.model.trim() : ''
+    const model =
+      chosen && !chosen.startsWith('gpt://')
+        ? 'gpt://' + folderId + '/' + chosen
+        : chosen || (old?.folderId === folderId ? old.model : models[1])
+    if (!models.includes(model))
+      throw Error('Выберите модель Алисы AI из своего каталога')
+    const entered = typeof d.key === 'string' ? d.key.trim() : ''
+    const key = d.clearKey
+      ? ''
+      : entered || (old?.folderId === folderId ? secret(old) : '')
+    api.validateAliceKey(key)
+    return {
+      id: old?.id || randomUUID(),
+      preset: 'alice',
+      type: 'openai',
+      url: api.aliceUrl,
+      folderId,
+      ...details,
+      model,
+      key,
+    }
+  }
   function draft(d) {
     const old = d.id ? profile(d.id) : null
     if (old?.auth)
       throw Error('Изменение адреса для входа через браузер запрещено')
+    if (old && (old.preset === 'alice') !== (d.preset === 'alice'))
+      throw Error('Создайте отдельное подключение для Алисы AI или другого API')
+    if (d.preset === 'alice') return aliceDraft(d, old)
     const preset = presets.find((x) => x.id === d.preset)
     if (d.preset && !preset) throw Error('Неизвестный провайдер')
     const type = preset?.type || d.type
@@ -152,7 +219,7 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
     const { key, ...p } = draft(data)
     if (!p.model) throw Error('Выберите модель или введите название')
     if (key) p.cipher = encrypt(key)
-    p.models = [...new Set([p.model, ...data.models])]
+    if (p.preset !== 'alice') p.models = [...new Set([p.model, ...data.models])]
     return commit(p)
   }
   async function exclusive(id, fn) {
@@ -181,6 +248,12 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
   async function active(id, force = false) {
     return exclusive(id, async () => {
       const p = profile(id)
+      if (p.preset === 'alice') {
+        api.validateAliceProfile(p)
+        const key = secret(p)
+        api.validateAliceKey(key)
+        return { ...p, ...aliceCatalog(p.folderId), key }
+      }
       if (!p.auth) return { ...p, key: secret(p) }
       if (
         !Object.hasOwn(routes, p.auth) ||
@@ -376,17 +449,14 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
   }
   function browser(id) {
     const url =
-      presets.find((x) => x.id === id)?.keys ||
-      (id === 'usage'
-        ? 'https://chatgpt.com/settings/usage'
-        : id === 'router'
-          ? 'https://openrouter.ai/settings/keys'
-          : null)
+      presets.find((x) => x.id === id)?.keys || browserRoutes.get(id)
     if (!url) throw Error('Неизвестный кабинет')
     return open(url)
   }
   async function probe(d) {
-    return catalog(await api.models(draft(d)), d.preset)
+    const p = draft(d)
+    if (p.preset === 'alice') return p.models
+    return catalog(await api.models(p), d.preset)
   }
   return {
     visible,
