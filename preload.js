@@ -15,6 +15,7 @@ for (const op of [
   'cancelLogin',
   'catalog',
   'browser',
+  'webControl',
   'store',
   'remove',
   'copy',

@@ -983,3 +983,33 @@ h2 {
   margin: 5px 0;
   background: var(--hover);
 }
+
+#webPanel {
+  width: min(540px, 92vw);
+  max-height: 88vh;
+  overflow: auto;
+  padding: 22px 24px;
+}
+#webPanel p {
+  line-height: 1.55;
+  margin: 8px 0 14px;
+}
+#webPanel h3 {
+  margin: 18px 0 6px;
+  font-size: 15px;
+}
+#webState {
+  border-radius: 10px;
+  background: #101115;
+  color: var(--text);
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+#web.active, #webPanel.connected #webState {
+  color: #87dcba;
+  background: #78dbac13;
+}
+#webInstall, #webStop { border: 1px solid var(--line); }
+#webFeedback { color: var(--accent); overflow-wrap: anywhere; }
+#webFolder { margin-top: 9px; user-select: text; overflow-wrap: anywhere; }
+#web, #studio { flex-shrink: 0; font-size: 13px; }

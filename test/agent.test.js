@@ -73,7 +73,9 @@ async function fixture(
       this.emit('closed')
     }
   }
+  const opened = []
   const electron = {
+    shell: { openExternal: async url => opened.push(url), openPath: async () => "" },
     app: Object.assign(new EventEmitter(), {
       hasSingleInstanceLock: () => ownsLock,
       requestSingleInstanceLock: () => !ownsLock,
@@ -178,7 +180,7 @@ async function fixture(
       folder: '',
       ...extra,
     })
-  return { dir, requests, reviews, executed, send, invoke, win: windows[0], app: electron.app }
+  return { dir, requests, reviews, executed, send, invoke, opened, win: windows[0], app: electron.app }
 }
 
 test('DeepSeek gets the approved script result in one step, without project or hardware presets', async (t) => {
@@ -791,4 +793,21 @@ test('studio IPC imports and previews a local PNG without opening a network conn
   await assert.rejects(qa.invoke('studio',{action:'preview',id:'../servers.json'}))
   assert.equal(await qa.invoke('studio',{action:'forget',id:item.id}),true)
   assert.deepEqual(await qa.invoke('studio',{action:'list'}),[])
+})
+
+test('opening a website from chat only asks for the URL and never tries a script or model', async t => {
+  const qa = await fixture(t, { decisions: [true, false] })
+  const visit = content => qa.send({ history:[{role:'user', content}] })
+  const yes = await visit('Открой сайт https://example.org/menu')
+  assert.equal(yes.done, true)
+  assert.deepEqual(qa.opened,['https://example.org/menu'])
+  assert.equal(qa.reviews[0].web,'open')
+  const no = await visit('Открой веб-страницу заказа в ресторане «Моремания»')
+  assert.match(no.error,/отмен/i)
+  assert.match(qa.reviews[1].command,/yandex.ru/)
+  assert.equal(qa.opened.length,1)
+  assert.deepEqual(qa.executed,[])
+  assert.deepEqual(qa.requests,[])
+  assert.deepEqual(await qa.invoke('webControl',{action:'status'}),{state:'off'})
+  await assert.rejects(qa.invoke('webControl',{action:'click',targetId:'1'}))
 })

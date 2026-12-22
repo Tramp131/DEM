@@ -289,3 +289,49 @@ test('a pending file import blocks sending and switching until it joins the corr
   assert.deepEqual(Array.from(calls[0].ids),['source'])
   assert.equal(saved.at(-1).chats[0].messages.at(-1).model,'vision-specialist')
 })
+
+test('web requests use only the current instruction and never leak into later model or project context', async () => {
+  const { get, dem, saved, run } = await fixture()
+  const calls = []
+  dem.chat = async data => {
+    calls.push(structuredClone(data))
+    return { text:'Личный ответ по странице',steps:[],done:true }
+  }
+  dem.list=async()=>({items:[]})
+  run('enabled=true; project="/demo"')
+  get('#prompt').value='/web Нажми «Меню»'
+  await get('#send').onclick()
+  assert.deepEqual(calls[0].history,[{role:'user',content:'/web Нажми «Меню»'}])
+  assert.ok(!calls[0].folder && !calls[0].system)
+  assert.equal(saved.at(-1).chats[0].messages.at(-1).localOnly,true)
+  get('#prompt').value='Привет'
+  await get('#send').onclick()
+  assert.deepEqual(calls[1].history.map(m=>m.content),['chat A','Привет'])
+  assert.equal(calls[1].folder,'/demo')
+})
+test('simple web opening works before a model is configured',async()=>{
+  const {run,get,sent}=await fixture()
+  run('state.server=null;state.model=null')
+  get('#prompt').value='Открой сайт https://example.org'
+  await get('#send').onclick()
+  assert.equal(sent.length,1)
+  assert.equal(sent[0].length,1)
+})
+test('web results and private addresses are displayed but kept out of saved history',async()=>{
+  const {get,run,dem,saved}=await fixture()
+  dem.chat=async()=>({text:'SECRET-PAGE-CONTENT',steps:[],done:true})
+  run('switchChat()')
+  get('#prompt').value='/web https://example.org/account?token=SECRET-TOKEN проанализируй'
+  await get('#send').onclick()
+  assert.match(run('current().messages.at(-1).text'),/SECRET-PAGE-CONTENT/)
+  assert.doesNotMatch(JSON.stringify(saved),/SECRET-PAGE-CONTENT|SECRET-TOKEN/)
+})
+test('a pasted browser pairing code is never queued for the chat or saved', async()=>{
+  const { get, sent, saved } = await fixture()
+  const code='54321.'+'a'.repeat(43)
+  get('#prompt').value='Мой код '+code
+  await get('#send').onclick()
+  assert.equal(sent.length,0)
+  assert.ok(!JSON.stringify(saved).includes(code))
+  assert.match(get('#toast').textContent,/расширени/)
+})

@@ -17,12 +17,14 @@
     <script defer src="connections.js"></script>
     <link rel="stylesheet" href="studio.css" />
     <script defer src="studio-ui.js"></script>
+    <script defer src="web-intent.js"></script>
+    <script defer src="web-ui.js"></script>
     <script defer src="ui.js"></script>
     <script defer src="updater-ui.js"></script>
   </head>
   <body>
     <aside id="side">
-      <div class="brand" title="DEM 0.4.3">
+      <div class="brand" title="DEM 0.4.4">
         <img src="mark.svg" alt="" /> DEM
         <button
           data-icon="panel-left"
@@ -90,6 +92,7 @@
         >
           Терминал
         </button>
+        <button id="web" title="Открытие сайтов и работа с вкладкой">Браузер</button>
         <button id="studio" title="Изображения и презентации PowerPoint">Студия</button>
         <button data-icon="panel-right" id="workspace">Проект</button>
       </header>
@@ -226,5 +229,31 @@
     <dialog id="dialog"><div id="modal"></div></dialog>
     <div id="toast" hidden></div>
     <div id="updater" hidden></div>
+    <dialog id="webPanel" aria-labelledby="webHeading">
+      <div class="row">
+        <h2 class="grow" id="webHeading">Браузер</h2>
+        <button id="webClose" aria-label="Закрыть" data-icon="x"></button>
+      </div>
+      <p class="note">Ссылки открываются через браузер по умолчанию. Введите в чате «Открой сайт example.org» или укажите название для поиска в Яндексе.</p>
+      <div id="webState" role="status"></div>
+      <div id="webSetup">
+        <h3>1. Установите расширение DEM</h3>
+        <p>Один раз загрузите папку как распакованное расширение в режиме разработчика. В Яндекс Браузере откройте browser://extensions, в Chrome — chrome://extensions, в Edge — edge://extensions.</p>
+        <button id="webInstall">Показать папку расширения</button>
+        <div id="webFolder" class="note" hidden></div>
+        <h3>2. Подключите одну вкладку</h3>
+        <p>Скопируйте одноразовый код и вставьте его в расширение DEM на нужной странице. Код действует 3 минуты. Не вставляйте его в чат или на сайт.</p>
+      </div>
+      <div id="webOnline" hidden>
+        <p>В чате можно написать «Проанализируй открытую вкладку» или «/web Нажми “Меню” и назови цены». Для смены вкладки отключитесь и получите новый код.</p>
+      </div>
+      <p class="note">DEM попросит разрешение перед отправкой текста модели и перед каждым нажатием. После 15 минут бездействия доступ закроется.</p>
+      <div id="webFeedback" role="alert"></div>
+      <div class="row end">
+        <button id="webStop" hidden>Отключить</button>
+        <button id="webCopy" class="primary">Скопировать код</button>
+        <button id="webDone" class="primary" hidden>К чату</button>
+      </div>
+    </dialog>
   </body>
 </html>
