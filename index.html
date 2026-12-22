@@ -19,12 +19,13 @@
     <script defer src="studio-ui.js"></script>
     <script defer src="web-intent.js"></script>
     <script defer src="web-ui.js"></script>
+    <script defer src="alice-ui.js"></script>
     <script defer src="ui.js"></script>
     <script defer src="updater-ui.js"></script>
   </head>
   <body>
     <aside id="side">
-      <div class="brand" title="DEM 0.4.4">
+      <div class="brand" title="DEM 0.4.5">
         <img src="mark.svg" alt="" /> DEM
         <button
           data-icon="panel-left"
@@ -55,6 +56,10 @@
       </button>
       <button data-icon="book-open" id="memory">Память</button>
       <button data-icon="server" id="connections">Подключения</button>
+      <label class="alice-quick" title="Бесплатная Алиса получит только текст запроса. Если она недоступна, выбранная модель получит исходный вопрос. Без основной модели Алиса ответит сама.">
+        <input id="aliceQuick" type="checkbox" />
+        <span>Улучшить мои запросы с помощью Алисы AI</span>
+      </label>
       <div class="rule"></div>
       <div class="label">
         История
@@ -114,6 +119,8 @@
             placeholder="Напишите сообщение или /run и задачу для ПК…"
             autofocus
           ></textarea>
+          <div id="aliceNotice" role="status" hidden></div>
+          <div id="searchNotice" role="status" hidden></div>
           <div class="bar">
             <button
               id="attach"
@@ -234,7 +241,10 @@
         <h2 class="grow" id="webHeading">Браузер</h2>
         <button id="webClose" aria-label="Закрыть" data-icon="x"></button>
       </div>
-      <p class="note">Ссылки открываются через браузер по умолчанию. Введите в чате «Открой сайт example.org» или укажите название для поиска в Яндексе.</p>
+      <p>Для поиска не нужен код. Напишите «Найди в Яндексе салон красоты в Казани».</p>
+      <button id="webSearch">Поиск в Яндексе</button>
+      <p class="note">DEM отправит фразу в Яндекс, а запрос и общедоступную выдачу — выбранной модели без дополнительного подтверждения.</p>
+      <h3>Работа с открытой вкладкой</h3>
       <div id="webState" role="status"></div>
       <div id="webSetup">
         <h3>1. Установите расширение DEM</h3>
@@ -247,7 +257,7 @@
       <div id="webOnline" hidden>
         <p>В чате можно написать «Проанализируй открытую вкладку» или «/web Нажми “Меню” и назови цены». Для смены вкладки отключитесь и получите новый код.</p>
       </div>
-      <p class="note">DEM попросит разрешение перед отправкой текста модели и перед каждым нажатием. После 15 минут бездействия доступ закроется.</p>
+      <p class="note">Для работы с вашей вкладкой через расширение DEM попросит разрешение перед отправкой текста модели и перед каждым нажатием. После 15 минут бездействия доступ закроется. Ссылки открываются в браузере по умолчанию.</p>
       <div id="webFeedback" role="alert"></div>
       <div class="row end">
         <button id="webStop" hidden>Отключить</button>

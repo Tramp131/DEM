@@ -55,6 +55,47 @@ const claude = {
   key: 'test-key',
 }
 
+test('Ollama returns truncation status and keeps it out of subsequent requests', async (t) => {
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    assert.equal(url, 'http://localhost:11434/api/chat')
+    requests.push(JSON.parse(options.body))
+    return new Response(
+      JSON.stringify({ message: { content: 'Часть ответа' }, done: false }) +
+        '\n' +
+        JSON.stringify({
+          message: { content: '' },
+          done: true,
+          done_reason: requests.length === 1 ? 'length' : 'stop',
+        }) +
+        '\n',
+    )
+  })
+  const provider = { type: 'ollama', url: 'http://localhost:11434', model: 'test' }
+  const messages = [{ role: 'user', content: 'Test' }]
+  const emitted = []
+  const signal = new AbortController().signal
+  const reply = await api.chat(provider, messages, [], signal, (event) =>
+    emitted.push(event),
+  )
+  assert.equal(reply.truncated, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(reply)), {
+    role: 'assistant', content: 'Часть ответа',
+  })
+  assert.deepEqual(emitted, [
+    { text: 'Часть ответа' },
+    { text: '\n\n*Ответ ограничен моделью по длине.*' },
+  ])
+  messages.push(reply, { role: 'user', content: 'Continue' })
+  const normal = await api.chat(provider, messages, [], signal, () => {})
+  assert.deepEqual(normal, { role: 'assistant', content: 'Часть ответа' })
+  assert.equal(Object.hasOwn(normal, 'truncated'), false)
+  assert.deepEqual(requests[1].messages[1], {
+    role: 'assistant', content: 'Часть ответа',
+  })
+  assert.equal(reply.truncated, true)
+})
+
 test('Claude normalizes API paths and lists all models', async (t) => {
   assert.equal(
     api.normalize('anthropic', 'https://api.anthropic.com'),
@@ -368,4 +409,147 @@ test('Chat Completions displays refusal without dispatching mixed tool calls', a
   assert.equal(reply.tool_calls, undefined)
   assert.equal(reply.refusal, true)
   assert.equal(emitted.map((e) => e.text || '').join(''), 'Не могу.')
+})
+
+const alice = {
+  type: 'openai',
+  preset: 'alice',
+  url: 'https://ai.api.cloud.yandex.net/v1',
+  folderId: 'b1g-test-folder',
+  model: 'gpt://b1g-test-folder/aliceai-llm-flash',
+  key: 'fixture-api-key',
+}
+
+test('Alice sends chat completions with API-key and catalog headers and streams text', async (t) => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, ...options })
+    return openAIEvents([{ content: 'При' }, { content: 'вет' }])
+  })
+  const emitted = []
+  const signal = new AbortController().signal
+  const messages = [{ role: 'user', content: 'Test' }]
+  const reply = await api.chat(alice, messages, [], signal, (event) => emitted.push(event))
+  assert.deepEqual(reply, { role: 'assistant', content: 'Привет' })
+  assert.deepEqual(emitted, [{ text: 'При' }, { text: 'вет' }])
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].url, 'https://ai.api.cloud.yandex.net/v1/chat/completions')
+  assert.equal(calls[0].redirect, 'error')
+  assert.equal(calls[0].signal, signal)
+  assert.equal(calls[0].method, 'POST')
+  assert.deepEqual(calls[0].headers, {
+    Authorization: 'Api-Key fixture-api-key',
+    'OpenAI-Project': 'b1g-test-folder',
+    'Content-Type': 'application/json',
+  })
+  assert.deepEqual(JSON.parse(calls[0].body), { model: alice.model, messages, stream: true })
+})
+
+test('Alice Pro accepts ordinary chat without tools and its reasoning is private', async (t) => {
+  const pro = { ...alice, model: 'gpt://b1g-test-folder/aliceai-llm' }
+  const messages = [{ role: 'system', content: 'System' }, { role: 'user', content: 'Question' }]
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ url, ...options })
+    return openAIEvents([{ reasoning_content: 'Internal' }, { content: 'Ответ.' }])
+  })
+  const emitted = []
+  const reply = await api.chat(pro, messages, [], AbortSignal.timeout(2000), (event) => emitted.push(event))
+  assert.deepEqual(reply, { role: 'assistant', content: 'Ответ.' })
+  assert.deepEqual(emitted, [{ status: 'Модель обдумывает ответ…' }, { text: 'Ответ.' }])
+  assert.equal(requests[0].url, pro.url + '/chat/completions')
+  assert.deepEqual(JSON.parse(requests[0].body), { model: pro.model, messages, stream: true })
+})
+
+test('Alice Pro parses a streamed tool request and keeps it paired with the result', async (t) => {
+  const pro = { ...alice, model: 'gpt://b1g-test-folder/aliceai-llm' }
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push(JSON.parse(options.body))
+    if (requests.length === 1) return openAIEvents([
+      { tool_calls: [{ index: 0, id: 'call-1', function: { name: 'read_file', arguments: '{"path":' } }] },
+      { tool_calls: [{ index: 0, function: { arguments: '"a.txt"}' } }] },
+    ], 'tool_calls')
+    return openAIEvents([{ content: 'Read complete.' }])
+  })
+  const messages = [{ role: 'user', content: 'Read project file' }]
+  const signal = AbortSignal.timeout(2000)
+  const answer = await api.chat(pro, messages, tools, signal, () => {})
+  assert.deepEqual(answer.tool_calls, [{ type: 'function', id: 'call-1', function: {
+    name: 'read_file', arguments: '{"path":"a.txt"}',
+  } }])
+  const result = { role: 'tool', tool_call_id: 'call-1', content: 'Example' }
+  messages.push(answer, result)
+  assert.equal((await api.chat(pro, messages, [], signal, () => {})).content, 'Read complete.')
+  assert.deepEqual(requests[0].tools, tools)
+  assert.deepEqual(requests[1].messages, messages)
+  assert.equal(requests[1].tools, undefined)
+})
+
+test('Alice Pro identifies explicit rejection of the tools parameter without misclassifying text errors', async (t) => {
+  const pro = { ...alice, model: 'gpt://b1g-test-folder/aliceai-llm' }
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    error: { message: "Unsupported parameter: 'tools'" },
+  }, { status: 400 }))
+  const chat = (available) => api.chat(pro, [{ role: 'user', content: 'Test' }], available,
+    AbortSignal.timeout(2000), () => {})
+  await assert.rejects(chat(tools), (error) => error.toolsUnsupported === true)
+  await assert.rejects(chat([]), (error) => error.status === 400 && !error.toolsUnsupported)
+})
+
+test('Alice refuses to send credentials or chat messages with an altered route or model', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => openAIEvents([{ content: 'Oops' }]))
+  for (const changed of [
+    { url: 'https://other.example/v1' },
+    { url: 'https://ai.api.cloud.yandex.net/v1/other' },
+    { type: 'anthropic' },
+    { folderId: 'other-folder' },
+    { folderId: 'bad\r\nvalue' },
+    { model: 'gpt://other-folder/aliceai-llm' },
+    { model: 'gpt://b1g-test-folder/another-model' },
+    { key: '' },
+  ]) {
+    await assert.rejects(api.chat({ ...alice, ...changed }, [], [], new AbortController().signal, () => {}),
+      /Алис|каталог|модел|ключ/i)
+  }
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('Alice reports authentication, permissions, quotas and upstream errors without revealing the key', async (t) => {
+  let status, payload
+  t.mock.method(globalThis, 'fetch', async () => Response.json(payload, { status }))
+  const chat = () => api.chat(alice, [], tools, new AbortController().signal, () => {})
+  const errors = [
+    [401, { message: 'Unknown api key ' + alice.key }, /401.*ключ/i],
+    [403, { message: 'No permission to use model ' + alice.key }, /403.*каталог.*прав/i],
+    [429, { error: { message: 'Rate exhausted ' + alice.key } }, /429.*(квот|лимит)/i],
+    [400, { message: 'Invalid model URI with ' + alice.key }, /400.*Invalid model URI.*•••/i],
+    [503, { message: 'Unavailable ' + alice.key }, /503.*недоступ/i],
+  ]
+  for (const [code, body, expected] of errors) {
+    status = code
+    payload = body
+    await assert.rejects(chat, (error) => {
+      assert.match(error.message, expected)
+      assert.equal(error.status, status)
+      assert.equal(error.message.includes(alice.key), false)
+      return true
+    })
+  }
+  status = 400
+  payload = { message: 'This model does not support tools' }
+  await assert.rejects(chat, (error) => error.toolsUnsupported === true)
+})
+
+test('Alice does not disclose the key in an interrupted response stream', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response(new ReadableStream({
+    start(controller) {
+      controller.error(Error('Interrupted ' + alice.key))
+    },
+  })))
+  await assert.rejects(api.chat(alice, [], [], new AbortController().signal, () => {}), (error) => {
+    assert.match(error.message, /прерван/i)
+    assert.equal(error.message.includes(alice.key), false)
+    return true
+  })
 })

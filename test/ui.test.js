@@ -16,6 +16,7 @@ async function fixture() {
       value: '', children, style: {}, classList: { toggle() {} },
       focus() {}, scrollHeight: 10, clientHeight: 1, scrollTop: 0,
       showModal() { this.open = true }, close() { this.open = false },
+      addEventListener() {}, removeEventListener() {},
       replaceChildren(...items) { children.splice(0, children.length, ...items) },
       append(...items) { children.push(...items) },
       querySelectorAll: () => [],
@@ -39,6 +40,8 @@ async function fixture() {
           row.lastChild = get('menu' + i)
           return row
         })
+      if (name === '#modelResults .entry')
+        return [...get('#modelResults').innerHTML.matchAll(/class="entry /g)].map((_, i) => get('modelRow' + i))
       if (name === '#tree button')
         return [...get('#tree').innerHTML.matchAll(/<button/g)].map((_, i) => get('file' + i))
       return []
@@ -334,4 +337,461 @@ test('a pasted browser pairing code is never queued for the chat or saved', asyn
   assert.equal(sent.length,0)
   assert.ok(!JSON.stringify(saved).includes(code))
   assert.match(get('#toast').textContent,/расширени/)
+})
+
+test('auto search discloses Yandex and the selected model while typing without changing the existing hint', async () => {
+  const {get,run}=await fixture()
+  const existing=get('#hint').textContent
+  get('#prompt').value='/search салон красоты'
+  get('#prompt').oninput()
+  assert.equal(get('#searchNotice').hidden,false)
+  assert.match(get('#searchNotice').textContent,/Яндекс/)
+  assert.match(get('#searchNotice').textContent,/Test/)
+  assert.match(get('#searchNotice').textContent,/localhost:11434/)
+  assert.match(get('#searchNotice').textContent,/без подтверждения/i)
+  assert.equal(get('#hint').textContent,existing)
+  run('state.model="other";update()')
+  assert.match(get('#searchNotice').textContent,/other/)
+  get('#prompt').value='Привет'
+  get('#prompt').oninput()
+  assert.equal(get('#searchNotice').hidden,true)
+})
+test('search panel prefixes the existing draft without sending and is unavailable while pairing', async () => {
+  const {get,sent,run}=await fixture()
+  get('#prompt').value='салон красоты рядом'
+  get('#webPanel').showModal()
+  await get('#webSearch').onclick()
+  assert.equal(get('#prompt').value,'/search салон красоты рядом')
+  assert.equal(get('#webPanel').open,false)
+  assert.equal(sent.length,0)
+  await get('#webSearch').onclick()
+  assert.equal(get('#prompt').value,'/search салон красоты рядом')
+  run('browserPanel.reflect({state:"waiting"},true)')
+  assert.equal(get('#webSearch').disabled,true)
+  await get('#webSearch').onclick()
+  assert.equal(get('#webPanel').open,true)
+  run('browserPanel.reflect({state:"off"})')
+  assert.equal(get('#webSearch').disabled,false)
+})
+test('auto search rejects attachments and retains the draft without calling chat', async () => {
+  const {get,sent,run,saved}=await fixture()
+  run('pending=[{name:"private.txt",text:"SECRET"}]')
+  get('#prompt').value='/search салон'
+  await get('#send').onclick()
+  assert.equal(sent.length,0)
+  assert.equal(get('#prompt').value,'/search салон')
+  assert.equal(run('pending.length'),1)
+  assert.match(get('#toast').textContent,/вложени/)
+  assert.ok(!JSON.stringify(saved).includes('SECRET'))
+})
+test('auto search uses one isolated turn and keeps its answer out of persisted and later context', async () => {
+  const {get,dem,run,saved}=await fixture()
+  const calls=[]
+  dem.chat=async data=>{calls.push(structuredClone(data));return {text:'SEARCH-RESULT',steps:[],done:true}}
+  get('#prompt').value='/search салон'
+  await get('#send').onclick()
+  assert.equal(calls[0].webRequest,true)
+  assert.deepEqual(calls[0].history,[{role:'user',content:'/search салон'}])
+  assert.ok(!calls[0].folder && !calls[0].system)
+  assert.equal(run('current().messages.at(-1).text'),'SEARCH-RESULT')
+  assert.ok(!JSON.stringify(saved).includes('SEARCH-RESULT'))
+  get('#prompt').value='Привет'
+  await get('#send').onclick()
+  assert.deepEqual(calls[1].history.map(m=>m.content),['chat A','Привет'])
+})
+test('natural auto-search wording displays disclosure and rejects attached files before IPC', async () => {
+  const {get,sent,run}=await fixture()
+  for (const text of ['на открытой вкладки найди ближайший салн красоты','Найди в Яндексе салон красоты','/search салон красоты']) {
+    get('#prompt').value=text
+    get('#prompt').oninput()
+    assert.equal(get('#searchNotice').hidden,false,text)
+    assert.match(get('#searchNotice').textContent,/Яндекс/)
+    run('pending=[{name:"private.txt",text:"SECRET"}]')
+    await get('#send').onclick()
+    assert.equal(sent.length,0,text)
+    assert.equal(get('#prompt').value,text)
+    run('pending=[]')
+  }
+})
+
+test('only explicit automatic free settings enable the sidebar, never an old paid or manual helper', async () => {
+  const {run,get,dem,sent}=await fixture()
+  let calls=0
+  dem.coach=async()=>{calls++;return {}}
+  for (const previous of [{mode:'api',aliceId:'ya'}, {mode:'free',helperId:'manual'}, {mode:'free',helperId:'local'}, {mode:'free',helperId:'window',improve:false}]) {
+    run('state.alice='+JSON.stringify(previous)+';update()')
+    assert.equal(get('#aliceQuick').checked,false)
+    get('#prompt').value='Исходный вопрос'
+    await get('#send').onclick()
+  }
+  assert.equal(calls,0)
+  assert.equal(sent.length,4)
+})
+
+test('the exact accepted Alice suggestion stays in local history, not in follow-up requests or export',async()=>{
+  const {run,get,dem,saved}=await fixture()
+  run("state.alice={mode:'free',helperId:'window',context:true,preview:true};state.memory='PRIVATE';update()")
+  const calls=[]
+  const suggestion='Объясни явление в двух предложениях.'
+  let helper
+  dem.coach=async args=>{helper=args;return {advice:suggestion}}
+  dem.chat=async args=>{calls.push(args);return {steps:[],done:true,text:'OK',alicePrompt:args.advice}}
+  get('#prompt').value='Почему бывает дождь?'
+  await get('#send').onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(helper)),{mode:'window',direct:false,text:'Почему бывает дождь?',context:[]})
+  assert.equal(calls[0].advice,suggestion)
+  assert.equal(saved.at(-1).chats[0].messages.at(-1).alicePrompt,suggestion)
+  assert.equal(run('serialize(current().messages.at(-1)).content'),'OK')
+  assert.equal(get('#messages').children.at(-1).querySelector('.alice-prompt-slot').children.length,1)
+  get('#aliceQuick').checked=false
+  await get('#aliceQuick').onchange()
+  get('#prompt').value='А почему зимой?'
+  await get('#send').onclick()
+  assert.ok(!JSON.stringify(calls[1]).includes(suggestion))
+})
+
+test('unavailable free Alice silently falls back to one unchanged main-model request',async()=>{
+  for (const result of [null, {}, {skip:true}, {failed:true}, {advice:''}]) {
+    const {run,get,dem}=await fixture()
+    run("state.alice={mode:'free',helperId:'window'};update()")
+    const calls=[]
+    dem.coach=async()=>{if (!result) throw Error('offline');return result}
+    dem.chat=async args=>{calls.push(args);return {steps:[],done:true,text:'OK'}}
+    get('#prompt').value='Исходная формулировка'
+    await get('#send').onclick()
+    assert.equal(calls.length,1)
+    assert.equal(calls[0].history.at(-1).content,'Исходная формулировка')
+    assert.equal(calls[0].advice,undefined)
+    assert.equal(calls[0].id,'local')
+    assert.equal(run('current().messages.at(-1).error'),undefined)
+    assert.equal(run('current().messages.at(-1).alicePrompt'),undefined)
+    assert.equal(get('#aliceQuick').checked,true)
+    assert.equal(get('#prompt').value,'')
+  }
+})
+
+test('a failed primary request before delivery does not expose a draft suggestion as sent',async()=>{
+  const {run,get,dem}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'};update()")
+  dem.coach=async()=>({advice:'Не доставлено'})
+  dem.chat=async()=>{throw Error('offline')}
+  get('#prompt').value='Вопрос'
+  await get('#send').onclick()
+  assert.equal(run('current().messages.at(-1).alicePrompt'),undefined)
+  assert.equal(run('current().messages.at(-1).error'),'offline')
+})
+
+test('cancelling a pending coach cannot start the primary on a late response',async()=>{
+  const {run,get,dem,sent}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'}")
+  const late=Promise.withResolvers()
+  dem.coach=()=>late.promise
+  dem.stop=async()=>{}
+  get('#prompt').value='Нужна подсказка'
+  const send=get('#send').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  await get('#send').onclick()
+  late.resolve({advice:'Поздняя подсказка'})
+  await send
+  assert.equal(sent.length,0)
+  assert.equal(run('busy'),false)
+})
+test('Stop while Alice is unavailable never triggers a fallback request',async()=>{
+  const {run,get,dem,sent}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'}")
+  const late=Promise.withResolvers()
+  dem.coach=()=>late.promise
+  dem.stop=async()=>{}
+  get('#prompt').value='Вопрос'
+  const turn=get('#send').onclick()
+  await new Promise(resolve=>setImmediate(resolve))
+  await get('#send').onclick()
+  late.reject(Error('offline'))
+  await turn
+  assert.equal(sent.length,0)
+  assert.equal(get('#prompt').value,'Вопрос')
+  assert.equal(run('current().messages.at(-1).error'),'Остановлено')
+})
+
+test('configured free mode uses the window directly without the main model', async () => {
+  const {run,get,dem,sent}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'}; state.server=null; state.model=null; update()")
+  const calls=[]
+  dem.coach=async args=>{calls.push(args);return {reply:'Ответ Алисы'}}
+  get('#prompt').value='Первый вопрос'
+  run('searchNotice()')
+  assert.match(get('#aliceNotice').textContent,/https:\/\/alice\.yandex\.ru\//)
+  assert.match(get('#model span').textContent,/бесплатно/)
+  await get('#send').onclick()
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{mode:'window',direct:true,text:'Первый вопрос',context:[]}])
+  assert.equal(sent.length,0)
+  assert.equal(run('current().messages.at(-1).text'),'Ответ Алисы')
+  assert.ok(run('current().messages.slice(-2).every(m=>m.localOnly && m.aliceWindow)'))
+  run("state.server='local';state.model='x';state.alice.mode='off'")
+  get('#prompt').value='Вопрос основной модели'
+  await get('#send').onclick()
+  assert.doesNotMatch(JSON.stringify(sent),/Первый вопрос|Ответ Алисы/)
+})
+
+test('when Alice is the only model an outage keeps the draft and never chooses a paid profile', async () => {
+  const {run,get,dem,sent}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'};state.server=null;state.model=null")
+  dem.coach=async()=>{throw Error('Алиса недоступна')}
+  get('#prompt').value='Исходный вопрос'
+  await get('#send').onclick()
+  assert.equal(get('#prompt').value,'Исходный вопрос')
+  assert.equal(sent.length,0)
+  assert.match(run('current().messages.at(-1).error'),/Алиса недоступна/)
+  assert.ok(run('current().messages.slice(-2).every(m=>m.localOnly)'))
+})
+
+test('window recipient is visible for direct search text and skipped advice preserves the main request', async () => {
+  const {run,get,dem}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'};state.server=null;state.model=null")
+  get('#prompt').value='/search прогноз погоды в Москве'
+  run('searchNotice()')
+  assert.equal(get('#aliceNotice').hidden,false)
+  assert.match(get('#aliceNotice').textContent,/https:\/\/alice\.yandex\.ru\//)
+  run("state.server='local';state.model='x'")
+  let primary
+  dem.coach=async()=>({skip:true})
+  dem.chat=async args=>{primary=args;return {steps:[],done:true,text:'OK'}}
+  get('#prompt').value='Исходная формулировка'
+  await get('#send').onclick()
+  assert.equal(primary.advice,undefined)
+  assert.equal(primary.history.at(-1).content,'Исходная формулировка')
+})
+
+
+test('model picker can switch from Ollama to direct window and back without removing a profile', async () => {
+  const {run,get,dem,saved}=await fixture()
+  run("state.alice={mode:'free',helperId:'window'};enabled=true;project='/demo';verified='local'")
+  dem.remove=async()=>{throw Error('Profile removal must not be used')}
+  get('#model').onclick()
+  assert.match(get('#modelResults').innerHTML,/Алиса AI · бесплатно/)
+  assert.match(get('#modelResults').innerHTML,/https:\/\/alice\.yandex\.ru\//)
+  await get('modelRow0').onclick()
+  assert.equal(run('state.server'),null)
+  assert.equal(run('state.model'),null)
+  assert.equal(run('enabled'),false)
+  assert.equal(run('verified'),'')
+  assert.equal(run('project'),'/demo')
+  assert.equal(run('profiles.length'),1)
+  assert.equal(saved.at(-1).server,null)
+  get('#model').onclick()
+  assert.match(get('#modelResults').innerHTML,/class="entry selected"[^]*?Алиса AI · бесплатно/)
+  await get('modelRow1').onclick()
+  assert.equal(run('state.server'),'local')
+  assert.equal(run('state.model'),'x')
+  assert.equal(run('profiles.length'),1)
+  assert.equal(run('enabled'),false)
+  assert.equal(saved.at(-1).server,'local')
+})
+
+test('window model is available without profiles and never offered for a legacy implicit free setting', async () => {
+  const {run,get,dem,sent}=await fixture()
+  run("state.alice={mode:'free'}")
+  get('#model').onclick()
+  assert.doesNotMatch(get('#modelResults').innerHTML,/Алиса AI · бесплатно/)
+  let helper
+  dem.coach=async args=>{helper=args;return {skip:true}}
+  run('dialog.close()')
+  get('#prompt').value='Вопрос старого пользователя'
+  await get('#send').onclick()
+  assert.equal(helper,undefined)
+  assert.equal(sent.length,1)
+  run("state.alice.helperId='window';profiles=[];state.server=null;state.model=null")
+  get('#model').onclick()
+  assert.match(get('#modelResults').innerHTML,/Алиса AI · бесплатно/)
+  await get('modelRow0').onclick()
+  assert.equal(run('state.server'),null)
+})
+
+test('sidebar checkbox enables free Alice in DEM and disables it for the next turn',async()=>{
+  const {run,get,dem,saved}=await fixture()
+  const html=fs.readFileSync(path.resolve(__dirname,'../index.html'),'utf8')
+  assert.match(html,/<aside[^>]*>[^]*?<input[^>]*id="aliceQuick"[^>]*type="checkbox"[^>]*>[^]*?Улучшить мои запросы с помощью Алисы AI[^]*?<\/aside>/)
+  const box=get('#aliceQuick')
+  assert.equal(box.checked,false)
+  const calls=[]
+  dem.coach=async args=>{calls.push(args);return {advice:'Ответь просто.'}}
+  dem.chat=async args=>{calls.push(args);return {steps:[],done:true,text:'OK'}}
+  get('#prompt').value='Мой вопрос'
+  box.checked=true
+  await box.onchange()
+  assert.equal(get('#prompt').value,'Мой вопрос')
+  assert.equal(calls.length,0)
+  assert.equal(saved.at(-1).alice.helperId,'window')
+  assert.equal(saved.at(-1).alice.mode,'free')
+  assert.equal(saved.at(-1).alice.improve,true)
+  assert.equal(get('#aliceNotice').hidden,false)
+  assert.doesNotMatch(get('#aliceNotice').textContent,/расширени|браузер/i)
+  await get('#send').onclick()
+  assert.equal(calls[0].mode,'window')
+  assert.equal(calls[0].direct,false)
+  assert.equal(calls[1].advice,'Ответь просто.')
+  assert.equal(calls[1].id,'local')
+  box.checked=false
+  await box.onchange()
+  assert.equal(saved.at(-1).alice.mode,'off')
+  assert.equal(get('#aliceNotice').hidden,true)
+  get('#prompt').value='Без помощника'
+  await get('#send').onclick()
+  assert.equal(calls.length,3)
+  assert.equal(calls[2].id,'local')
+  assert.equal(calls[2].advice,undefined)
+})
+test('sidebar checkbox works without a profile and never requests external or paid access',async()=>{
+  const {run,get,dem,sent}=await fixture()
+  run('profiles=[];state.server=null;state.model=null;update()')
+  const box=get('#aliceQuick')
+  dem.coach=async a=>{
+    assert.equal(a.direct,true)
+    assert.equal(a.mode,'window')
+    assert.deepEqual(Array.from(a.context),[])
+    return {reply:'42'}
+  }
+  box.checked=true
+  await box.onchange()
+  get('#prompt').value='Сколько будет шесть на семь?'
+  await get('#send').onclick()
+  assert.equal(run('current().messages.at(-1).text'),'42')
+  assert.equal(sent.length,0)
+  box.checked=false
+  await box.onchange()
+  assert.equal(run('coachRoute(effectiveServer(),alicePrefs())'),undefined)
+  assert.equal(get('#model span').textContent,'Выбрать модель')
+})
+test('the checkbox has no settings and never changes the independently selected Alice Pro',async()=>{
+  const {run,get,saved,dem}=await fixture()
+  const html=fs.readFileSync(path.resolve(__dirname,'../index.html'),'utf8')
+  assert.doesNotMatch(html,/aliceQuickSettings|Настройки Алисы AI/)
+  run("profiles.push({id:'ya',preset:'alice',type:'openai',name:'Алиса AI Pro',url:'https://ai.api.cloud.yandex.net/v1',model:'gpt://abc/ali',models:['gpt://abc/ali'],hasKey:true});state.alice={mode:'api',aliceId:'ya',preview:true,context:true};state.server='ya';state.model='gpt://abc/ali'; update()")
+  const box=get('#aliceQuick')
+  assert.equal(box.checked,false)
+  let calls=0
+  dem.coach=async args=>{calls++;assert.equal(args.mode,'window');return {advice:'Объясни кратко.'}}
+  const sent=[]
+  dem.chat=async args=>{sent.push(args);return {steps:[],done:true,text:'OK'}}
+  for(const on of [true,false]){
+    box.checked=on
+    await box.onchange()
+    assert.equal(saved.at(-1).server,'ya')
+    assert.equal(run('effectiveServer().id'),'ya')
+    assert.equal(run('effectiveModel(effectiveServer())'),'gpt://abc/ali')
+    assert.equal(saved.at(-1).alice.preview,undefined)
+    get('#prompt').value='Вопрос'
+    await get('#send').onclick()
+    assert.equal(sent.at(-1).id,'ya')
+  }
+  assert.equal(calls,1)
+  assert.equal(sent[0].advice,'Объясни кратко.')
+  assert.equal(sent[1].advice,undefined)
+})
+test('former automatic Alice profiles use the free background chat with no extra context',async()=>{
+  const {run,get}=await fixture()
+  run("state.alice={mode:'free',helperId:'extension',context:true};update()")
+  assert.equal(get('#aliceQuick').checked,true)
+  assert.equal(run("coachRoute(effectiveServer(),alicePrefs()).mode"),'window')
+  run('busy=true;update()')
+  assert.equal(get('#aliceQuick').disabled,true)
+})
+
+test('failure to save the checkbox does not silently enable external requests',async()=>{
+  const {run,get,dem}=await fixture()
+  dem.persist=async()=>{throw Error('Диск недоступен')}
+  const box=get('#aliceQuick')
+  box.checked=true
+  await box.onchange()
+  assert.equal(box.checked,false)
+  assert.equal(run('alicePrefs().mode'),'off')
+  assert.match(get('#toast').textContent,/Диск недоступен/)
+  run('clearTimeout(toastTimer)')
+})
+
+test('changing the model is locked until the Alice setting is saved or rolled back',async()=>{
+  const {run,get,dem}=await fixture()
+  const gate=Promise.withResolvers()
+  dem.persist=()=>gate.promise
+  const box=get('#aliceQuick')
+  box.checked=true
+  const saving=box.onchange()
+  get('#model').onclick()
+  const openedDuringSave=run('!!dialog.open')
+  gate.reject(Error('Диск недоступен'))
+  await saving
+  run('clearTimeout(toastTimer)')
+  assert.equal(openedDuringSave,false)
+  assert.equal(box.checked,false)
+  assert.equal(box.disabled,false)
+  get('#model').onclick()
+  assert.equal(run('dialog.open'),true)
+})
+test('the Alice switch becomes available after a terminal command or a file import',async()=>{
+  const {run,get}=await fixture()
+  const box=get('#aliceQuick')
+  run("terminalEvent({kind:'start',command:'echo test',cwd:'/tmp'});update()")
+  assert.equal(box.disabled,true)
+  run("terminalEvent({kind:'end',summary:'OK',code:0})")
+  assert.equal(box.disabled,false)
+  await run("attachFiles(async()=>{update();return []})")
+  assert.equal(box.disabled,false)
+})
+
+function observePromptElements(run) {
+  // Add the browser's element names and initial <details> state to the shared DOM double.
+  run(`document.createElement = ((create) => tag => {
+    const node = create(tag)
+    node.localName = tag
+    if (tag === 'details') node.open = false
+    return node
+  })(document.createElement)`)
+}
+
+test('Alice prompt from saved history is plain text in a collapsed disclosure', async () => {
+  const { get, run, parsed } = await fixture()
+  observePromptElements(run)
+  const prompt = '**Точно** <img src=x onerror=alert(1)>\nВторая строка'
+  run(`current().messages.push({role:'assistant',text:'Ответ',steps:[],alicePrompt:${JSON.stringify(prompt)}})
+    current().messages.push({role:'assistant',text:'Без подсказки',steps:[]})`)
+  const before = parsed()
+  run('render()')
+  const [, withPrompt, withoutPrompt] = get('#messages').children
+  assert.match(withPrompt.innerHTML, /class="alice-prompt-slot"/)
+  const disclosure = withPrompt.querySelector('.alice-prompt-slot').children[0]
+  assert.ok(disclosure, 'saved Alice prompt is visible as a disclosure')
+  assert.equal(disclosure.localName, 'details')
+  assert.equal(disclosure.open, false)
+  assert.equal(disclosure.children[0].localName, 'summary')
+  assert.equal(disclosure.children[0].textContent, 'Промпт Алисы')
+  assert.equal(disclosure.children[1].textContent, prompt)
+  assert.equal(disclosure.children[1].innerHTML, undefined)
+  assert.equal(withoutPrompt.querySelector('.alice-prompt-slot').children.length, 0)
+  assert.equal(parsed() - before, 2, 'only assistant answers pass through Markdown')
+  disclosure.open = true
+  run('render()')
+  const restored = get('#messages').children[1].querySelector('.alice-prompt-slot').children[0]
+  assert.equal(restored.open, false, 'opening history again starts with a collapsed disclosure')
+  assert.equal(restored.children[1].textContent, prompt)
+})
+
+test('Alice prompt appears during repaint without resetting an expanded disclosure', async () => {
+  const { get, run } = await fixture()
+  observePromptElements(run)
+  run(`{
+    const m = {role:'assistant',text:'',steps:[]}
+    stream = {m,el:message(m),rendered:0,status:'Жду ответ'}
+  }`)
+  const slot = get('#messages').children.at(-1).querySelector('.alice-prompt-slot')
+  assert.equal(slot.children.length, 0)
+  run("stream.m.alicePrompt = 'Точная подсказка'; repaint()")
+  const disclosure = slot.children[0]
+  assert.ok(disclosure, 'submitted Alice prompt is shown before the answer is finished')
+  assert.equal(disclosure.open, false)
+  disclosure.open = true
+  run("stream.m.text = 'Ответ'; repaint(); repaint(true)")
+  assert.equal(slot.children.length, 1)
+  assert.equal(slot.children[0], disclosure)
+  assert.equal(disclosure.open, true)
+  assert.equal(disclosure.children[1].textContent, 'Точная подсказка')
 })
