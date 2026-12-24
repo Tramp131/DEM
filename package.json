@@ -1,7 +1,7 @@
 {
   "name": "dem",
   "productName": "DEM",
-  "version": "0.4.6",
+  "version": "0.4.7",
   "description": "Персональная рабочая область с локальными и внешними моделями",
   "main": "bootstrap.js",
   "scripts": {

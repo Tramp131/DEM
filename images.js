@@ -96,7 +96,7 @@ function imageInfo(buffer) {
 }
 function object(value) { return value && typeof value === 'object' && !Array.isArray(value) }
 function whole(value) { return Number.isInteger(value) && value > 0 }
-async function transformImage(buffer, options = {}, render) {
+async function transformImage(buffer, options = {}, render, paint) {
   const info = imageInfo(buffer)
   if (!object(options) || Object.keys(options).some(k => !['crop','width','height','rotate','flip','format','quality'].includes(k))) throw Error('Некорректные параметры изображения')
   const crop = options.crop === undefined ? { x: 0, y: 0, width: info.width, height: info.height } : options.crop
@@ -113,14 +113,14 @@ async function transformImage(buffer, options = {}, render) {
   const mime = 'image/' + (options.format || 'png')
   dimensions(mime, width, height)
   if (typeof render !== 'function') throw Error('Рендерер изображения недоступен')
-  const data = await render(renderImage, { dataUrl: 'data:' + info.mime + ';base64,' + buffer.toString('base64'), crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height }, rotate: options.rotate || 0, flip: options.flip || '', width, height, mime, quality: options.quality ?? 0.92 })
+  const data = await render(renderImage, { dataUrl: 'data:' + info.mime + ';base64,' + buffer.toString('base64'), crop: { x: crop.x, y: crop.y, width: crop.width, height: crop.height }, rotate: options.rotate || 0, flip: options.flip || '', width, height, mime, quality: options.quality ?? 0.92, ...(paint ? {paint} : {}) })
   if (typeof data !== 'string' || !data.startsWith('data:' + mime + ';base64,')) throw Error('Рендерер вернул неверный формат')
   const output = decodeBase64(data.slice(data.indexOf(',') + 1))
   const actual = imageInfo(output)
   if (actual.width !== width || actual.height !== height || actual.mime !== mime) throw Error('Рендерер вернул неверные размеры')
   return output
 }
-async function renderImage({ dataUrl, crop, rotate, flip, width, height, mime, quality }) {
+async function renderImage({ dataUrl, crop, rotate, flip, width, height, mime, quality, paint }) {
     const image = await new Promise((resolve, reject) => {
       const img = new Image()
       img.onload = () => resolve(img)
@@ -130,6 +130,15 @@ async function renderImage({ dataUrl, crop, rotate, flip, width, height, mime, q
     const canvas = (w, h) => { const c = document.createElement('canvas'); c.width = w; c.height = h; return c }
     const source = canvas(crop.width, crop.height)
     source.getContext('2d').drawImage(image, crop.x, crop.y, crop.width, crop.height, 0, 0, crop.width, crop.height)
+    if (paint) {
+      const ctx = source.getContext('2d')
+      const pixels = ctx.getImageData(0, 0, width, height)
+      if (!window.demPaintPixels(pixels, paint)) throw Error('Укажите область перекраски на фото.')
+      ctx.putImageData(pixels, 0, 0)
+      const png = source.toDataURL('image/png')
+      source.width = source.height = 0
+      return png
+    }
     const turn = rotate === 90 || rotate === 270
     const oriented = canvas(turn ? crop.height : crop.width, turn ? crop.width : crop.height)
     const ctx = oriented.getContext('2d')

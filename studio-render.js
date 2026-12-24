@@ -66,7 +66,7 @@ function validateDeck(deck) {
 }
 function createRenderer(BrowserWindow) {
   if (typeof BrowserWindow !== 'function') throw Error('BrowserWindow недоступен')
-  const files = ['studio-render.html', 'studio-render.css', 'studio-ui.js'].map(file => pathToFileURL(path.join(__dirname, file)).href)
+  const files = ['studio-render.html', 'studio-render.css', 'studio-segment.js', 'studio-ui.js'].map(file => pathToFileURL(path.join(__dirname, file)).href)
   const allowed = new Set(files)
   async function run(fn, arg, signal, pdfOptions) {
     if (signal?.aborted) throw Error('Рендер остановлен')

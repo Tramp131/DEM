@@ -802,7 +802,7 @@ function studioIntent(text, files) {
     else if (photo) {
       if (/обреж|обрез|поверн|переверн|отрази|уменьш|увелич|масштаб|размер|конвертир|преобразуй в|сохрани в|crop|resize|rotate|convert|flip/iu.test(text))
         mode = 'transform'
-      else if (/замен|измени|перерису|убери|удали|дорису|добавь|разукрась|сделай|replace|remove|redraw|add\b|edit\b/iu.test(text))
+      else if (/замен|измени|перерису|убери|удали|дорису|добавь|разукрась|(?:пере|по|рас)крас|поменяй цвет|смени цвет|сделай|recolou?r|paint\b|change the colou?r|replace|remove|redraw|add\b|edit\b/iu.test(text))
         mode = 'image'
       else mode = 'vision'
     }
@@ -941,7 +941,7 @@ async function submitMessage(fromTerminal) {
       const result = await dem.studio(request)
       m.text = result.text
       // Browser tokens and previews are transient. Never persist them in chat history.
-      if (result.offer && !stream.cancelled) {
+      if ((result.offer || result.recolor) && !stream.cancelled) {
         proposal = { media, step:{ ...selection, mode, prompt:intent.prompt, response:result } }
         m.text += ' Продолжите в Студии.'
       }

@@ -888,3 +888,20 @@ test('free Alice search discloses Yandex and Alice before sending with helper on
     assert.equal(sent.length,0)
   }
 })
+
+test('recoloring a photo opens a private Studio preview and never routes the photo to vision',async()=>{
+  const { get,dem,run,saved }=await fixture()
+  run('window.demStudio={open:(files,data)=>{window.proposal=data}}')
+  const steps=[]
+  dem.studio=async args=>{
+    steps.push(structuredClone(args))
+    return {text:'Проверьте цвет',recolor:{token:'hidden-draft',dataUrl:'data:image/png;base64,privatePixels'}}
+  }
+  run('window.demStudioAttach({id:"input",name:"Кадр.png",kind:"image"})')
+  get('#prompt').value='Перекрась стол в зелёный'
+  await get('#send').onclick()
+  assert.equal(steps[0].action,'compose')
+  assert.equal(steps[0].mode,'image')
+  assert.equal(run('window.proposal.response.recolor.token'),'hidden-draft')
+  assert.doesNotMatch(JSON.stringify(saved),/privatePixels|hidden-draft/)
+})
