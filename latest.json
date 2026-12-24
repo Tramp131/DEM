@@ -1,12 +1,12 @@
 {
-  "version": "0.4.6",
+  "version": "0.4.7",
   "electron": "45.8.2",
-  "sourceSha": "f1cfa8db4eb6011c83f718a47bba2f8d43083684",
-  "notes": "- Merge pull request #9 from Tramp131/dev\n- DEM 0.4.6: обновлённая Студия, подбор иллюстраций и встроенный Chromium\n- Merge pull request #8 from Tramp131/dev\n- DEM 0.4.5: Алиса AI, подключение AI Pro и поиск в Яндексе\n- Merge pull request #6 from Tramp131/dev\n- test: web-bridge — ECONNRESET при отказе на большое тело тоже считается отказом\n- Версия 0.4.4: подключение вкладки браузера (web-*), правки интерфейса и подтверждений\n- Merge pull request #5 from Tramp131/dev\n- test: пустой временный конфиг git вместо os.devNull для Windows\n- ci: вывод тестов в формате spec, чтобы падения были видны в хвосте лога\n- Версия 0.4.3: студия и офисные файлы, история, изображения, усиленный релиз\n- Merge pull request #4 from Tramp131/dev\n- Версия 0.4.2\n- build: ad-hoc подпись macOS-сборки, чтобы Gatekeeper не писал «повреждено»\n- Merge pull request #3 from Tramp131/dev\n- ci: явно скачивать Electron перед сборкой Windows\n- Merge pull request #2 from Tramp131/dev\n- test: код выхода отсутствующего файла не зависит от ls\n- CI/CD на Windows, Ubuntu, macOS и автообновление из ветки publish\n- DEM 0.4.1: исходники и терминал bash/zsh для macOS и Linux\n",
+  "sourceSha": "764cd84ce024f4c5edc5965383ca1115bda94b29",
+  "notes": "- Merge pull request #10 from Tramp131/dev\n- DEM 0.4.7: перекраска предметов на фото и локальный редактор FLUX.2 klein 4B\n- Merge pull request #9 from Tramp131/dev\n- DEM 0.4.6: обновлённая Студия, подбор иллюстраций и встроенный Chromium\n- Merge pull request #8 from Tramp131/dev\n- DEM 0.4.5: Алиса AI, подключение AI Pro и поиск в Яндексе\n- Merge pull request #6 from Tramp131/dev\n- test: web-bridge — ECONNRESET при отказе на большое тело тоже считается отказом\n- Версия 0.4.4: подключение вкладки браузера (web-*), правки интерфейса и подтверждений\n- Merge pull request #5 from Tramp131/dev\n- test: пустой временный конфиг git вместо os.devNull для Windows\n- ci: вывод тестов в формате spec, чтобы падения были видны в хвосте лога\n- Версия 0.4.3: студия и офисные файлы, история, изображения, усиленный релиз\n- Merge pull request #4 from Tramp131/dev\n- Версия 0.4.2\n- build: ad-hoc подпись macOS-сборки, чтобы Gatekeeper не писал «повреждено»\n- Merge pull request #3 from Tramp131/dev\n- ci: явно скачивать Electron перед сборкой Windows\n- Merge pull request #2 from Tramp131/dev\n- test: код выхода отсутствующего файла не зависит от ls\n",
   "bundle": {
-    "file": "app-0.4.6.json.gz",
-    "size": 650971,
-    "sha256": "f938b8100ae4dd001a002aa23eec660ab24cdd4fd1786015fde143d95c81f4ef"
+    "file": "app-0.4.7.json.gz",
+    "size": 675758,
+    "sha256": "d31a6e53d57b275d3dbe923ce8dda2be9fccbbb87ad4d3f213aea888275949d2"
   },
-  "releaseUrl": "https://github.com/Tramp131/DEM/releases/tag/v0.4.6"
+  "releaseUrl": "https://github.com/Tramp131/DEM/releases/tag/v0.4.7"
 }
