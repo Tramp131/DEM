@@ -17,7 +17,7 @@ const formats = {
 }
 function planMessages(kind, payload, allowAnswer, illustrate = false) {
   const body = JSON.stringify(payload)
-  if (body.length > 120000) throw Error('Слишком много текста для модели. Разделите документ или используйте ручную правку.')
+  if (body.length > 120000) throw Error('Слишком много текста для модели. Разделите документ.')
   const instructions = [...shared, ...formats[kind]]
   if (illustrate)
     instructions.push('Пользователь разрешил предложить не более 4 новых иллюстраций. Для их генерации укажи поле imagePrompt вместо image на соответствующем слайде либо в операции image/replaceImage. Каждое описание — до 1000 символов, без личных данных, команд, ссылок и путей. Запрос отдельно увидит и подтвердит пользователь.')
@@ -26,7 +26,7 @@ function planMessages(kind, payload, allowAnswer, illustrate = false) {
   return [{ role:'system',content:instructions.join('\n') }, { role:'user',content:body }]
 }
 function parsePlan(reply, kind, allowAnswer = false) {
-  const invalid = () => Error('Модель не вернула корректный план. Уточните задачу или используйте ручные правки.')
+  const invalid = () => Error('Модель не вернула корректный план. Уточните задачу или выберите другую модель.')
   if (reply?.refusal) throw Error(reply.content || 'Модель отклонила запрос')
   if (reply?.tool_calls?.length || typeof reply?.content !== 'string' || reply.content.length > 256000)
     throw invalid()

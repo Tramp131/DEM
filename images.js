@@ -255,6 +255,8 @@ async function generateImage(profile, prompt, sourceBufferOrNull, signal) {
     path = '/images/generations'
   }
   const result = await request(p, path, body, signal)
-  return decodeBase64(result?.data?.[0]?.b64_json)
+  const value = result?.data?.[0]?.b64_json
+  if (!value) throw Object.assign(Error('Сервис не вернул изображение в формате b64_json'), { code:'NO_IMAGE' })
+  return decodeBase64(value)
 }
 module.exports = { imageInfo, transformImage, describeImage, generateImage, renderImage }

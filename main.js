@@ -18,10 +18,10 @@ const { createHistory } = require('./history')
 const { webIntent } = require('./web-intent')
 const { adviceText, browserPrompt } = require('./alice-prompts')
 const { askInBackground } = require('./alice-window')
-const { runWeb } = require('./web-agent')
 const { searchYandex } = require('./search-window')
 const { createWebSession } = require('./web-session')
 const { createStudio, supportsMedia } = require('./studio')
+const { createImageSearch } = require('./studio-search')
 const { createRenderer } = require('./studio-render')
 const api = require('./provider'),
   ws = require('./workspace')
@@ -164,15 +164,13 @@ handle('login', accounts.login)
 handle('cancelLogin', accounts.cancel)
 handle('catalog', accounts.reload)
 handle('browser', accounts.browser)
-handle('webControl', args => {
-  if (closing && args?.action !== 'stop') throw Error('Окно закрывается')
-  return web.control(args)
-})
 handle('copy', (s) => clipboard.writeText(s))
 const mediaFilter = { name: 'Изображения и презентации', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pptx'] }
 function startStudio(dir) {
   return createStudio({
     dir, accounts, ...createRenderer(BrowserWindow),
+    askAlice: (text, signal) => askInBackground({ WebContentsView, session }, text, signal),
+    searchImages: createImageSearch({ WebContentsView, session }),
     pick: async () => (await dialog.showOpenDialog(win, {
       title: 'Открыть локальную копию в студии',
       properties: ['openFile', 'multiSelections'], filters: [mediaFilter],
@@ -186,10 +184,10 @@ function startStudio(dir) {
       detail: file + '\nСтарая версия сохранится рядом с расширением .bak.',
       buttons: ['Отмена', 'Заменить с копией'], defaultId: 0, cancelId: 0,
     })).response === 1,
-    consent: async ({ recipient, model, purpose, data, prompt }) => (await dialog.showMessageBox(win, {
+    consent: async ({ recipient, model, purpose, data, prompt, free }) => (await dialog.showMessageBox(win, {
       type: 'question', message: 'Передать данные модели?',
       detail: [purpose, 'Получатель — ' + recipient, 'Модель — ' + model, 'Данные — ' + data,
-        'Сервис может списать плату за запрос.', '', prompt.slice(0, 1000) +
+        free ? 'Бесплатный веб-чат Алисы в фоновом режиме.' : 'Сервис может списать плату за запрос.', '', prompt.slice(0, 1000) +
         (prompt.length > 1000 ? '…' : '')].join('\n'),
       buttons: ['Отмена', 'Передать один раз'], defaultId: 0, cancelId: 0, noLink: true,
     })).response === 1,
@@ -323,7 +321,8 @@ handle('coach', async ({ mode, text, direct }) => {
   if (mode !== 'window') return { skip:true }
   const webAction = typeof text === 'string' && webIntent(text)
   if (typeof text !== 'string' || !text.trim() || text.includes('\n\nФайл ') ||
-      computer.localTask(text) || (webAction && !(direct && webAction.autoSearch))) {
+      computer.localTask(text) || webAction) {
+    if (direct && webAction?.autoSearch) throw Error('Для поиска используйте строку чата DEM.')
     if (direct) throw Error('Для этой задачи выберите основную модель. Данные не отправлены.')
     return { skip:true }
   }
@@ -362,13 +361,7 @@ handle(
       job = new AbortController()
       try {
         const input = { profile:id, model, text:user.content, intent:browse }
-        // A public search owns its own window. Losing an unrelated extension
-        // binding must neither stop this job nor expose that tab to the model.
-        const answer = browse.autoSearch
-          ? await runWeb({ accounts, progress:emit,
-              search:(...args) => searchYandex({ BrowserWindow, session }, ...args),
-            }, input, AbortSignal.any([job.signal, AbortSignal.timeout(600000)]))
-          : await web.run(input, job.signal)
+        const answer = await web.run(input, job.signal)
         return { ...answer, done:true, profiles:accounts.visible() }
       } catch (e) {
         return { text:'', done:false, error:job.signal.aborted ? 'Остановлено' :
@@ -696,7 +689,11 @@ else {
       profileFile = path.join(dir, 'servers.json')
       historyStore = createHistory(dir)
       studio = startStudio(dir)
-      web = createWebSession({ dir, accounts, ask, shell, clipboard, emit })
+      web = createWebSession({
+        WebContentsView, session, accounts, ask, emit,
+        search:(...args) => searchYandex({ WebContentsView, session }, ...args),
+        askAlice:(text, signal) => askInBackground({ WebContentsView, session }, text, signal),
+      })
       profiles = load(profileFile, [])
       Menu.setApplicationMenu(null)
       session.defaultSession.setPermissionRequestHandler((wc, perm, cb) =>

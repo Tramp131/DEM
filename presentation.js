@@ -454,6 +454,7 @@ function validateSlide(data, images) {
   if (data.bullets !== undefined) slide.bullets = list(data.bullets, 60).map(s => text(s, 1500))
   if (data.image !== undefined) slide.image = imageData(data.image, images)
   if (data.notes !== undefined) slide.notes = text(data.notes)
+  if (data.credit !== undefined) slide.credit = text(data.credit, 4000)
   if (data.table !== undefined) {
     slide.table = list(data.table, 30).map(row => list(row, 15).map(s => text(s, 1000)))
     requireThat(slide.table.length && slide.table[0].length && slide.table.every(r => r.length === slide.table[0].length), 'Таблица должна быть прямоугольной')
@@ -474,6 +475,56 @@ function addGeneratedSlide(pptx, data, theme, width, height) {
   const margin = Math.min(width, height) * 0.075, titleH = height * 0.15
   const titleFont = Math.max(12, Math.min(34, 34 * width / 13.333, 1600 / Math.max(data.title.length, 1)))
   slide.addShape(pptx.ShapeType.rect, { x: 0, y: 0, w: width, h: height * 0.025, line: { color: theme, transparency: 100 }, fill: { color: theme } })
+  // A short illustrated story gets one coherent copy group and a dominant image.
+  // Keep the generic grid for dense or multi-block material.
+  const illustrated = width > height && data.image && data.title.length <= 42 &&
+    !/[\r\n]/.test(data.title) && data.body?.trim() && data.body.length <= 180 &&
+    !/[\r\n]/.test(data.body) && !data.bullets?.length && !data.table && !data.chart
+  if (illustrated) {
+    const gap = margin * 0.85, availableW = width - 2 * margin - gap
+    const copyW = availableW * 0.32, imageW = availableW - copyW
+    const imageH = height - 2 * margin, imageX = margin + copyW + gap
+    const scale = Math.min(width / 13.333333, height / 7.5)
+    let headingSize = 32 * scale, bodySize = 20 * scale
+    const lineHeight = (value, size, average) => {
+      const capacity = Math.max(1, Math.floor(copyW * 72 / (size * average)))
+      let lines = 0, used = 0
+      for (const word of value.trim().split(/\s+/)) {
+        const length = Array.from(word).length
+        if (!used || used + length + 1 > capacity) {
+          lines += Math.ceil(length / capacity)
+          used = length % capacity || capacity
+        } else used += length + 1
+      }
+      return Math.max(1, lines) * size * 1.38 / 72
+    }
+    let headingH = lineHeight(data.title, headingSize, .61)
+    let bodyH = lineHeight(data.body, bodySize, .55)
+    const textGap = margin * .45
+    const shrink = Math.min(1, (imageH - textGap) / (headingH + bodyH))
+    headingH *= shrink
+    bodyH *= shrink
+    headingSize *= shrink
+    bodySize *= shrink
+    const copyY = (height - headingH - bodyH - textGap) / 2
+    slide.addText(data.title, {
+      x: margin, y: copyY, w: copyW, h: headingH, fontFace: 'Arial',
+      fontSize: headingSize, color: theme, bold: true, margin: 0, valign: 'top', fit: 'shrink',
+    })
+    slide.addText(data.body, {
+      x: margin, y: copyY + headingH + textGap, w: copyW, h: bodyH, fontFace: 'Arial',
+      fontSize: bodySize, color: '243247', margin: 0, valign: 'top', fit: 'shrink',
+    })
+    const { width: iw, height: ih } = data.image
+    const imageScale = Math.min(imageW / iw, imageH / ih)
+    const w = iw * imageScale, h = ih * imageScale
+    slide.addImage({
+      data: data.image.data, altText: data.credit,
+      x: imageX + (imageW - w) / 2, y: (height - h) / 2, w, h,
+    })
+    if (data.notes) slide.addNotes(data.notes)
+    return
+  }
   slide.addText(data.title, { x: margin, y: height * 0.055, w: width - 2 * margin, h: titleH, fontFace: 'Arial', fontSize: titleFont, color: theme, bold: true, margin: 0, valign: 'mid', fit: 'shrink' })
   const blocks = []
   if (data.body || data.bullets?.length) blocks.push('text')
@@ -495,7 +546,7 @@ function addGeneratedSlide(pptx, data, theme, width, height) {
     } else if (blocks[i] === 'image') {
       const { width: iw, height: ih } = data.image, scale = Math.min(boxW / iw, boxH / ih)
       const w = iw * scale, h = ih * scale
-      slide.addImage({ data: data.image.data, x: x + (boxW - w) / 2, y: y + (boxH - h) / 2, w, h })
+      slide.addImage({ data: data.image.data, altText: data.credit, x: x + (boxW - w) / 2, y: y + (boxH - h) / 2, w, h })
     } else if (blocks[i] === 'table') {
       const table = data.table.map((row, rowIndex) => row.map(cellText => ({ text: cellText, options: rowIndex ? { color: '243247' } : { fill: { color: theme }, color: 'FFFFFF', bold: true } })))
       const fontSize = Math.max(6, Math.min(15, boxH * 72 / table.length / 1.75, boxW * 72 / table[0].length / 4))
@@ -1006,7 +1057,8 @@ function appendImage(deck, slide, data, op) {
   const extension = child(tree, 'extLst') || null
   const pic = addElement(tree, deck.p, 'p:pic', {}, extension)
   const nv = addElement(pic, deck.p, 'p:nvPicPr')
-  addElement(nv, deck.p, 'p:cNvPr', { id: nextShapeId(root), name: 'Изображение DEM' })
+  addElement(nv, deck.p, 'p:cNvPr', { id: nextShapeId(root), name: 'Изображение DEM',
+    ...(op.credit ? { descr:text(op.credit, 4000) } : {}) })
   addElement(nv, deck.p, 'p:cNvPicPr')
   addElement(nv, deck.p, 'p:nvPr')
   const fill = addElement(pic, deck.p, 'p:blipFill'), blip = addElement(fill, ns, 'a:blip')
@@ -1025,7 +1077,8 @@ function usesRelationship(root, id) {
   }
   return false
 }
-function replaceImage(deck, slide, picture, data) {
+function replaceImage(deck, slide, picture, data, credit) {
+  if (credit) descendants(picture, 'cNvPr')[0]?.setAttribute('descr', text(credit, 4000))
   const blip = descendants(picture, 'blip')[0]
   requireThat(blip, 'Не найдено изображение')
   const imageIds = new Set([picture, ...walk(picture)].flatMap(n => [relAttr(n, 'embed'), relAttr(n, 'link')]).filter(Boolean))
@@ -1208,7 +1261,7 @@ async function editPresentation(buffer, operations, images = {}) {
     } else if (op.op === 'image') appendImage(deck, slide.name, imageData(op.image, images), op)
     else if (['replace', 'style', 'replaceImage'].includes(op.op)) {
       const content = slideContent(deck, slide.name, new Map(), false)
-      if (op.op === 'replaceImage') replaceImage(deck, slide.name, content.pictures[index(op.index, content.pictures.length)], imageData(op.image, images))
+      if (op.op === 'replaceImage') replaceImage(deck, slide.name, content.pictures[index(op.index, content.pictures.length)], imageData(op.image, images), op.credit)
       else {
         const p = content.paragraphs[index(op.index, content.paragraphs.length)]
         if (op.op === 'replace') replaceParagraph(p, text(op.text))

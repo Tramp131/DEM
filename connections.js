@@ -6,7 +6,7 @@ const modelName = (p, m) =>
 function syncProfiles(next) {
   profiles = next
   const p = server()
-  if (state.server && (!p || p.signedOut || !p.models.includes(state.model))) {
+  if (state.server && (!p || p.signedOut || p.planDisabled || !p.models.includes(state.model))) {
     state.server = null
     state.model = null
     verified = ''
@@ -573,17 +573,15 @@ function editServer(
 function chooseModel(filter) {
   if (locked()) return
   if (typeof filter !== 'string') filter = ''
-  const directAlice = alicePrefs().mode === 'free'
   const items = profiles
-    .filter((p) => !p.signedOut)
+    .filter((p) => !p.signedOut && !p.planDisabled)
     .flatMap((p) => p.models.map((m) => ({ p, m })))
-  if (!items.length && !directAlice) return settings()
   const hasRouter = items.some((x) => x.p.auth === 'router')
   popup(
     'Выбор модели',
     '<input id="filterModels" placeholder="Поиск по названию модели или сервера"><select id="filterServer"><option value="">Все подключения</option>' +
       profiles
-        .filter((p) => !p.signedOut)
+        .filter((p) => !p.signedOut && !p.planDisabled)
         .map(
           (p) =>
             '<option value="' + esc(p.id) + '">' +
@@ -608,8 +606,7 @@ function chooseModel(filter) {
       '<div id="modelResults"></div>' +
       end('Подключения'),
   )
-  $('#filterServer').value =
-    filter || (!directAlice && server()?.auth === 'router' ? state.server : '')
+  $('#filterServer').value = filter
   function redraw() {
     const term = $('#filterModels').value.toLowerCase().trim(),
       id = $('#filterServer').value
@@ -622,7 +619,7 @@ function chooseModel(filter) {
         (!family || m.startsWith(family)) &&
         (modelName(p, m) + ' ' + p.name + ' ' + m).toLowerCase().includes(term),
     )
-    if (directAlice && !id && (aliceWindowLabel + ' фоновый режим ' + aliceWindowUrl).toLowerCase().includes(term))
+    if (!id && (aliceWindowLabel + ' фоновый режим ' + aliceWindowUrl).toLowerCase().includes(term))
       result.unshift({ p:null, m:null })
     $('#modelResults').innerHTML =
       result

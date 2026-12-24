@@ -1,7 +1,7 @@
 {
   "name": "dem",
   "productName": "DEM",
-  "version": "0.4.5",
+  "version": "0.4.6",
   "description": "Персональная рабочая область с локальными и внешними моделями",
   "main": "bootstrap.js",
   "scripts": {
@@ -42,6 +42,13 @@
       "mark.svg",
       "package.json",
       "vendor/**",
+      "!web-addon.js",
+      "!web-popup.html",
+      "!web-popup.css",
+      "!web-popup.js",
+      "!web-install.js",
+      "!web-bridge.js",
+      "!web-ui.js",
       "!test/**",
       "!scripts/**",
       "!packaging/**",

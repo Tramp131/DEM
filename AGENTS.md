@@ -91,7 +91,10 @@ if (Test-Path -LiteralPath "$out\resources\default_app.asar") {
 }
 $app = Join-Path $out 'resources\app'
 New-Item -ItemType Directory -Path $app | Out-Null
-Copy-Item -Path '*.js','*.css','*.html','icon.png','mark.svg','package.json','README.md','vendor' -Destination $app -Recurse
+$excluded = @((Get-Content package.json -Raw | ConvertFrom-Json).build.files | Where-Object { $_ -match '^![\w.-]+$' } | ForEach-Object { $_.Substring(1) })
+Get-Item -Path '*.js','*.css','*.html','icon.png','mark.svg','package.json','README.md','vendor' |
+  Where-Object { $excluded -notcontains $_.Name } |
+  Copy-Item -Destination $app -Recurse
 Copy-Item -LiteralPath '.\README.md' -Destination $out
 ```
 

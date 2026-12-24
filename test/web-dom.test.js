@@ -60,7 +60,7 @@ function page(options = {}) {
     // executeScript serializes a fresh function each time, so state must not be
     // kept on the function object or inside a module closure.
     context.command = command;
-    return JSON.parse(JSON.stringify(vm.runInContext(`(${demPage.toString()})(command)`, context)));
+    return JSON.parse(JSON.stringify(vm.runInContext(`(${demPage.toString()})(command, ${!!options.background})`, context)));
   }
   return { document, nodes, textNodes, add, element, run };
 }
@@ -313,4 +313,15 @@ test('a safe anchor is the single target when its child also has a button role',
   p.add('span', 'Раздел', { role: 'button' }, a);
   assert.deepEqual(p.run({ action: 'inspect' }).elements,
     [{ id: '1', label: 'Раздел', kind: 'link', href: 'https://local.test/section' }]);
+});
+
+test('hidden Chromium can read and hit-test a link without triggering a second window', () => {
+  const p = page({background:true});
+  p.document.visibilityState = 'hidden';
+  const link = p.add('a', 'Дальше', { href: 'https://other.test/next', target:'_blank' });
+  const result = p.run({action:'inspect'});
+  assert.equal(result.elements.length, 1);
+  assert.deepEqual(click(p, result), {href:'https://other.test/next'});
+  assert.equal(link.clicks, 0);
+  assert.throws(() => click(p, result));
 });

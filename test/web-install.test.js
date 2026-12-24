@@ -29,8 +29,10 @@ test('a complete, reusable extension is available without broad host or tabs acc
   assert.deepEqual(fs.readdirSync(dir),[path.basename(folder)])
   assert.equal(require('../web-install').installationSecret,undefined)
   const bundled=require('../scripts/bundle-lib').list()
+  for (const retired of ['web-addon.js','web-popup.html','web-popup.css','web-popup.js','web-install.js','web-bridge.js','web-ui.js'])
+    assert.ok(!bundled.includes(retired),retired)
   for (const file of files) {
-    assert.ok(bundled.includes(file))
+    assert.equal(bundled.includes(file),file === 'web-dom.js')
     assert.ok(fs.readFileSync(path.join(__dirname,'..',file)).equals(fs.readFileSync(path.join(folder,file))))
   }
   fs.writeFileSync(path.join(folder,'web-dom.js'),'changed')

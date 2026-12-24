@@ -3,7 +3,7 @@ const { randomUUID } = require('node:crypto')
 const { setTimeout: delay } = require('node:timers/promises')
 const { readSearchResults } = require('./search-dom')
 
-// The search window has no preload or chat IPC. Only the application can
+// The unattached search view has no preload or chat IPC. Only the application can
 // choose the starting address and the fixed script run in an isolated world.
 const extraction = [{ code: '(' + readSearchResults.toString() + ')()' }]
 let clearedPartition = 'dem-public-search'
@@ -24,7 +24,7 @@ function resourceAllowed(value) {
       /(?:^|\.)(?:yandex\.(?:ru|com|net)|ya\.ru|yastatic\.net|yandexcdn\.net|smartcaptcha\.yandexcloud\.net)$/i.test(url.hostname)
   } catch { return false }
 }
-async function searchYandex({ BrowserWindow, session }, address, signal, progress = () => {}) {
+async function searchYandex({ WebContentsView, session }, address, signal, progress = () => {}) {
   signal.throwIfAborted()
   const query = new URL(address).searchParams.get('text')
   if (!query?.trim() || address.length > 2048 ||
@@ -38,6 +38,7 @@ async function searchYandex({ BrowserWindow, session }, address, signal, progres
   const scope = session.fromPartition(partition, { cache:false })
   scope.setPermissionRequestHandler((_wc, _permission, callback) => callback(false))
   scope.setPermissionCheckHandler(() => false)
+  scope.setDevicePermissionHandler?.(() => false)
   const denyDownload = event => event.preventDefault()
   scope.on('will-download', denyDownload)
   scope.webRequest.onBeforeRequest((details, callback) => {
@@ -45,7 +46,7 @@ async function searchYandex({ BrowserWindow, session }, address, signal, progres
       ? !!locationType(details.url, query) : resourceAllowed(details.url)
     callback({ cancel:!allowed })
   })
-  let win, timer
+  let view, timer
   const stop = new AbortController()
   const lifetime = AbortSignal.any([signal, stop.signal])
   const timeout = (ms, reason) => {
@@ -53,27 +54,40 @@ async function searchYandex({ BrowserWindow, session }, address, signal, progres
     timer = setTimeout(() => stop.abort(Error(reason)), ms)
   }
   async function collect() {
-    win = new BrowserWindow({
-      show:false, width:1160, height:800, title:'DEM · Поиск в Яндексе',
-      autoHideMenuBar:true,
+    const size = { width:1160, height:800 }
+    view = new WebContentsView({
       webPreferences:{
         session:scope, sandbox:true, contextIsolation:true, nodeIntegration:false,
         webviewTag:false, backgroundThrottling:false, webSecurity:true,
+        offscreen:true, disableDialogs:true,
       },
     })
-    const wc = win.webContents
+    // A detached view still needs a viewport for responsive search layouts.
+    view.setBounds({ x:0, y:0, ...size })
+    const wc = view.webContents
+    wc.setFrameRate(15)
+    // Set Chromium's desktop viewport once its renderer is available.
+    wc.on('dom-ready', () => {
+      if (lifetime.aborted || wc.isDestroyed()) return
+      try {
+        wc.enableDeviceEmulation({
+          screenPosition:'desktop', screenSize:size, viewSize:size,
+          viewPosition:{ x:0, y:0 }, deviceScaleFactor:1, scale:1,
+        })
+      } catch { stop.abort(Error('Не удалось подготовить страницу поиска Яндекса.')) }
+    })
     wc.setWindowOpenHandler(() => ({ action:'deny' }))
     wc.setAudioMuted(true)
     wc.on('will-navigate', (event, url) => {
       if (!locationType(url, query)) event.preventDefault()
     })
     wc.on('login', (event, _details, _auth, callback) => { event.preventDefault(); callback() })
-    wc.once('render-process-gone', () => stop.abort(Error('Окно поиска завершило работу')))
-    win.once('closed', () => stop.abort(Error('Окно поиска закрыто')))
+    wc.once('render-process-gone', () => stop.abort(Error('Процесс поиска завершил работу')))
+    wc.once('destroyed', () => stop.abort(Error('Процесс поиска закрыт')))
     timeout(35000, 'Яндекс не вернул выдачу вовремя. Повторите поиск позже.')
-    try { await win.loadURL(address) }
-    catch { throw Error('Не удалось загрузить выдачу Яндекса. Проверьте подключение к интернету.') }
-    let challenged = false, firstReady, snapshot, sameSince
+    try { await wc.loadURL(address) }
+    catch { lifetime.throwIfAborted(); throw Error('Не удалось загрузить выдачу Яндекса. Проверьте подключение к интернету.') }
+    let firstReady, snapshot, sameSince
     const resetSnapshots = () => { firstReady = snapshot = sameSince = undefined }
     for (;;) {
       lifetime.throwIfAborted()
@@ -115,14 +129,12 @@ async function searchYandex({ BrowserWindow, session }, address, signal, progres
             now - firstReady >= (hasLinks ? 1750 : 2450)) return page
       } else resetSnapshots()
       if (page?.state === 'empty') throw Error('Яндекс ничего не нашёл. Уточните поисковый запрос.')
-      if (page?.state === 'captcha' && !challenged) {
-        challenged = true
-        progress({ status:'Яндекс просит пройти проверку в окне поиска. Затем DEM продолжит автоматически.' })
-        timeout(180000, 'Время проверки Яндекса истекло. Повторите поиск.')
-        win.show()
-        if (!win.isDestroyed()) win.focus()
+      if (page?.state === 'captcha') {
+        const message = 'Яндекс запросил CAPTCHA. Автоматический поиск остановлен. Повторите поиск позже.'
+        progress({ status:message })
+        throw Error(message)
       }
-      await delay(challenged ? 650 : 350, null, { signal:lifetime })
+      await delay(350, null, { signal:lifetime })
     }
   }
   let onAbort
@@ -135,7 +147,7 @@ async function searchYandex({ BrowserWindow, session }, address, signal, progres
   } finally {
     lifetime.removeEventListener('abort', onAbort)
     clearTimeout(timer)
-    if (win && !win.isDestroyed()) win.destroy()
+    if (view && !view.webContents.isDestroyed()) view.webContents.close()
     void scope.clearStorageData().then(() => {
       scope.removeListener('will-download', denyDownload)
       scope.webRequest.onBeforeRequest(null)

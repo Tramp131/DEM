@@ -18,14 +18,13 @@
     <link rel="stylesheet" href="studio.css" />
     <script defer src="studio-ui.js"></script>
     <script defer src="web-intent.js"></script>
-    <script defer src="web-ui.js"></script>
     <script defer src="alice-ui.js"></script>
     <script defer src="ui.js"></script>
     <script defer src="updater-ui.js"></script>
   </head>
   <body>
     <aside id="side">
-      <div class="brand" title="DEM 0.4.5">
+      <div class="brand" title="DEM 0.4.6">
         <img src="mark.svg" alt="" /> DEM
         <button
           data-icon="panel-left"
@@ -97,7 +96,6 @@
         >
           Терминал
         </button>
-        <button id="web" title="Открытие сайтов и работа с вкладкой">Браузер</button>
         <button id="studio" title="Изображения и презентации PowerPoint">Студия</button>
         <button data-icon="panel-right" id="workspace">Проект</button>
       </header>
@@ -105,8 +103,32 @@
         <div id="welcome" class="width">
           <img src="mark.svg" alt="" />
           <h1>Чем займёмся?</h1>
-          <p id="subtitle"></p>
-          <div id="cards"></div>
+          <div id="cards" role="group" aria-label="Студия">
+            <button id="welcome-deck" type="button">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M2 3h20M4 3v13h16V3M8 21l4-5 4 5M8 12V9m4 3V6m4 6v-2" />
+              </svg>
+              <strong>Создать или редактировать презентацию</strong>
+              <span aria-hidden="true" data-icon="arrow-right"></span>
+            </button>
+            <button id="welcome-image" type="button">
+              <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <path d="m3.5 18 5-5 3.5 3.5 5.5-6 3.5 3.5M12 16.5l4.5 4.5" />
+              </svg>
+              <strong>Создать или найти фото или картинку</strong>
+              <span aria-hidden="true" data-icon="arrow-right"></span>
+            </button>
+          </div>
+          <div id="capabilities" role="group" aria-label="Возможности DEM">
+            <button id="welcome-files" data-icon="paperclip" title="Прикрепить файлы">Файлы</button>
+            <button id="welcome-search" data-icon="search" title="Поиск в Яндексе">Поиск</button>
+            <button id="welcome-project" data-icon="folder-open" title="Открыть панель проекта">Проект</button>
+            <button id="welcome-terminal" data-icon="terminal" title="Открыть терминал">Терминал</button>
+            <button id="welcome-code" data-icon="code-xml" title="Написать код">Код</button>
+            <button id="welcome-text" data-icon="pen-line" title="Улучшить текст">Текст</button>
+          </div>
         </div>
         <div id="messages" class="width"></div>
       </section>
@@ -236,34 +258,5 @@
     <dialog id="dialog"><div id="modal"></div></dialog>
     <div id="toast" hidden></div>
     <div id="updater" hidden></div>
-    <dialog id="webPanel" aria-labelledby="webHeading">
-      <div class="row">
-        <h2 class="grow" id="webHeading">Браузер</h2>
-        <button id="webClose" aria-label="Закрыть" data-icon="x"></button>
-      </div>
-      <p>Для поиска не нужен код. Напишите «Найди в Яндексе салон красоты в Казани».</p>
-      <button id="webSearch">Поиск в Яндексе</button>
-      <p class="note">DEM отправит фразу в Яндекс, а запрос и общедоступную выдачу — выбранной модели без дополнительного подтверждения.</p>
-      <h3>Работа с открытой вкладкой</h3>
-      <div id="webState" role="status"></div>
-      <div id="webSetup">
-        <h3>1. Установите расширение DEM</h3>
-        <p>Один раз загрузите папку как распакованное расширение в режиме разработчика. В Яндекс Браузере откройте browser://extensions, в Chrome — chrome://extensions, в Edge — edge://extensions.</p>
-        <button id="webInstall">Показать папку расширения</button>
-        <div id="webFolder" class="note" hidden></div>
-        <h3>2. Подключите одну вкладку</h3>
-        <p>Скопируйте одноразовый код и вставьте его в расширение DEM на нужной странице. Код действует 3 минуты. Не вставляйте его в чат или на сайт.</p>
-      </div>
-      <div id="webOnline" hidden>
-        <p>В чате можно написать «Проанализируй открытую вкладку» или «/web Нажми “Меню” и назови цены». Для смены вкладки отключитесь и получите новый код.</p>
-      </div>
-      <p class="note">Для работы с вашей вкладкой через расширение DEM попросит разрешение перед отправкой текста модели и перед каждым нажатием. После 15 минут бездействия доступ закроется. Ссылки открываются в браузере по умолчанию.</p>
-      <div id="webFeedback" role="alert"></div>
-      <div class="row end">
-        <button id="webStop" hidden>Отключить</button>
-        <button id="webCopy" class="primary">Скопировать код</button>
-        <button id="webDone" class="primary" hidden>К чату</button>
-      </div>
-    </dialog>
   </body>
 </html>

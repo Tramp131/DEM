@@ -40,13 +40,13 @@ async function toggleAliceQuick() {
 function effectiveServer() { return server() }
 function effectiveModel() { return state.model }
 function coachRoute(p, prefs) {
-  if (prefs.mode === 'free') return { mode:'window', direct:!p }
+  if (!p || prefs.mode === 'free') return { mode:'window', direct:!p }
 }
 function coachNotice(p, text, web) {
   const element = $('#aliceNotice')
   const route = coachRoute(p, alicePrefs())
   element.hidden = true
-  if (!text || enabled || pending.length || !route || (web && !(route.direct && web.autoSearch))) return
+  if (!text || enabled || pending.length || !route || web) return
   if (!web) {
     try { if (studioIntent(text, [])) return } catch { return }
   }

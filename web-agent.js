@@ -6,7 +6,7 @@ const clean = value => String(value || '').replace(/[\p{Cf}\x00-\x08\x0B\x0C\x0E
 const origin = url => new URL(safeAddress(url)).origin
 
 // Discard URL paths and query strings in the model's view. Display the exact
-// link to the owner locally before clicking. Never forward the browser's token,
+// link to the owner locally before clicking. Never forward the browser session,
 // tab/document ids, hidden form values, other turns, account keys or tool APIs.
 function modelView(page, task, clicked) {
   const concise = text => clean(text).replace(/https?:\/\/[^\s"'<>«»]+/giu, match => {
@@ -161,7 +161,7 @@ async function analyzeSearch({ accounts, search, progress, invoke }, intent, pro
 }
 
 async function runWeb(deps, input, signal) {
-  const { accounts, bridge, ask, open, connect, progress = () => {},
+  const { accounts, browser, ask, progress = () => {},
     modelChat: invoke = modelChat, settle = signal => delay(700, null, { signal }) } = deps
   const { profile, model, text } = input
   const intent = input.intent || webIntent(text)
@@ -176,43 +176,42 @@ async function runWeb(deps, input, signal) {
   }
   if (intent.url) {
     await permit({ web: 'open', command: intent.url, site: origin(intent.url),
-      purpose: intent.search ? 'Поиск в Яндексе · ' + new URL(intent.url).searchParams.get('text') : 'Открытие ссылки в браузере по умолчанию' })
-    await open(intent.url)
+      purpose: intent.search ? 'Поиск в Яндексе · ' + new URL(intent.url).searchParams.get('text') : 'Открытие ссылки в фоновом браузере DEM' })
+    progress({ status:'Открываю страницу в фоне…' })
+    await browser.open(intent.url, signal)
     signal.throwIfAborted()
-    progress({ action: 'Адрес передан браузеру', path: origin(intent.url) })
+    progress({ action:'Страница загружена', path:origin(intent.url) })
     if (!intent.analyze) return {
-      text: (intent.search ? 'Открыл поиск в Яндексе через браузер по умолчанию. Выберите подходящий результат.' :
-        'Передал адрес браузеру по умолчанию.') +
-        ' Для работы со страницей подключите её через «Браузер» и расширение DEM.',
+      text:'В фоновом браузере DEM открыта страница ' + origin(intent.url) +
+        '. Чтобы прочитать её, напишите «Перескажи открытую страницу».',
     }
   }
   const account = selected(accounts, profile, model)
-  if (intent.url || bridge.status().state !== 'connected') {
-    await connect(signal, !!intent.url)
-    signal.throwIfAborted()
-  }
-  const bound = origin(bridge.status().url)
-  if (intent.url && !intent.search && origin(intent.url) !== bound)
-    throw Error('Подключён другой сайт. Проверьте адрес и подключите запрошенную вкладку.')
+  const initial = browser.status()
+  if (initial.state !== 'connected')
+    throw Error('В фоновом браузере DEM нет открытой страницы. Укажите адрес, например /web прочитай https://example.org')
+  let bound = origin(initial.url)
+  if (intent.url && origin(intent.url) !== bound)
+    throw Error('Сайт изменился. Укажите адрес заново.')
   function requireTab() {
     signal.throwIfAborted()
-    const status = bridge.status()
+    const status = browser.status()
     if (status.state !== 'connected' || origin(status.url) !== bound)
-      throw Error('Вкладка отключена или изменилась. Подключите её заново.')
+      throw Error('Страница закрыта или изменилась. Укажите адрес заново.')
   }
   const clicked = []
   const used = new Set()
   for (;;) {
     signal.throwIfAborted()
-    progress({ status: 'Читаю подключённую вкладку…' })
+    progress({ status: 'Читаю страницу…' })
     let page
     try {
-      page = await bridge.request({ action:'inspect' }, signal)
+      page = await browser.request({ action:'inspect' }, signal)
     } catch (error) {
       if (!clicked.length || signal.aborted) throw error
-      throw Error('Нажатие передано. Проверить результат не удалось. Если сайт открыл новую вкладку, подключите её в меню «Браузер».')
+      throw Error('Нажатие передано. Проверить результат не удалось. Укажите адрес страницы заново.')
     }
-    if (origin(page.url) !== bound) throw Error('Сайт сменился. Подключите новую страницу.')
+    if (origin(page.url) !== bound) throw Error('Сайт сменился. Укажите новый адрес.')
     const view = modelView(page, intent.task, clicked)
     const canClick = intent.click && clicked.length < MAX_CLICKS
     const messages = [
@@ -253,9 +252,10 @@ async function runWeb(deps, input, signal) {
     requireTab()
     let response
     try {
-      response = await bridge.request({ action:'click', pageId:page.pageId, targetId:target.id }, signal)
+      response = await browser.request({ action:'click', pageId:page.pageId, targetId:target.id }, signal)
     } catch { /* The tab might already have navigated. Never retry a click. */ }
-    if (!response?.clicked) throw Error('Нажатие не подтверждено. Проверьте вкладку вручную перед повтором.')
+    if (!response?.clicked) throw Error('Нажатие не подтверждено. Проверьте состояние страницы перед повтором.')
+    if (target.href && response.site === origin(target.href)) bound = response.site
     used.add(fingerprint)
     clicked.push(view.page.elements.find(el => el.id === choice.click).label)
     progress({ action:'Выполнено нажатие', path:String(clicked.length), status:'Проверяю изменения на странице…' })
