@@ -210,6 +210,17 @@ test('failed writes remain dirty and close reports a persistent failure', async 
   assert.equal(saved.at(-1).chats[0].messages, undefined)
 })
 
+test('Studio starts empty from the toolbar and a chat attachment opens only on explicit selection', async () => {
+  const { get, run } = await fixture()
+  run('window.demStudio={open:(items=[])=>{window.opened=items}}')
+  run('window.demStudioAttach({id:"source",name:"Plan.pptx",kind:"pptx",count:3})')
+  await get('#studio').onclick()
+  assert.equal(run('window.opened.length'), 0)
+  assert.equal(run('pending.length'), 1)
+  await get('#files').children[0].children[0].onclick()
+  assert.equal(run('window.opened[0].id'), 'source')
+})
+
 test('chat routes a PPTX attachment to a bounded studio operation without file contents in history', async () => {
   const { get, dem, sent, saved, run } = await fixture()
   const file = { id:'source',name:'Plan.pptx',kind:'pptx',count:3 }
@@ -221,9 +232,9 @@ test('chat routes a PPTX attachment to a bounded studio operation without file c
   run('window.demStudioAttach({id:"source",name:"Plan.pptx",kind:"pptx",count:3})')
   get('#prompt').value='Исправь заголовок'
   await get('#send').onclick()
-  assert.equal(ops[0].action,'chat')
+  assert.equal(ops[0].action,'compose')
   assert.equal(ops[0].mode,'deck')
-  assert.deepEqual(ops[0].ids,['source'])
+  assert.equal(ops[0].id,'source')
   assert.equal(ops[0].profile,'local')
   assert.equal(sent.length,0)
   assert.equal(saved.at(-1).chats[0].messages.at(-1).artifact.id,'result')
@@ -232,7 +243,7 @@ test('chat routes a PPTX attachment to a bounded studio operation without file c
   await get('#send').onclick()
   assert.deepEqual(sent[0].map(x=>x.content),['chat A','Привет'])
 })
-test('image and deck commands select a specialist without switching the primary model',async()=>{
+test('image and deck commands use the current selection and ignore retired Studio settings',async()=>{
   const { get, dem, sent, run }=await fixture()
   const ops=[]
   dem.studio=async args=>{ops.push(structuredClone(args));return {text:'Готово'}}
@@ -242,7 +253,7 @@ test('image and deck commands select a specialist without switching the primary 
     await get('#send').onclick()
   }
   assert.deepEqual(ops.map(x=>x.mode),['image','deck','deck'])
-  assert.deepEqual(ops[0].generate,{profile:'other',model:'special'})
+  assert.ok(ops.every(o=>o.action==='compose' && o.profile==='local' && !o.generate))
   assert.equal(run('state.server'),'local')
   assert.equal(sent.length,0)
 })
@@ -262,11 +273,11 @@ test('drop adds bytes only to Studio and the correct action reaches it from chat
   assert.deepEqual(Array.from(calls[0].files[0].data),[34,55,66])
   get('#prompt').value='Уменьши до 640 пикселей'
   await get('#send').onclick()
-  assert.equal(calls[1].mode,'transform')
-  assert.deepEqual(calls[1].ids,['opaque'])
+  assert.equal(calls[1].mode,'image')
+  assert.equal(calls[1].id,'opaque')
   assert.doesNotMatch(JSON.stringify(saved.at(-1)),/arrayBuffer|"data"/)
-  assert.equal(run("studioIntent('/pptx Нарисуй иллюстрации для слайдов',[]).illustrate"),true)
-  assert.ok(!run("studioIntent('/pptx Доклад по бюджету',[]).illustrate"))
+  assert.equal(run("studioIntent('/pptx Нарисуй иллюстрации для слайдов',[]).mode"),'deck')
+  assert.equal(run("studioIntent('/pptx Доклад по бюджету',[]).mode"),'deck')
 })
 test('a pending file import blocks sending and switching until it joins the correct draft', async () => {
   const {dem,handlers,get,saved,run}=await fixture()
@@ -290,7 +301,7 @@ test('a pending file import blocks sending and switching until it joins the corr
   await importing
   await get('#send').onclick()
   assert.deepEqual(Array.from(calls[0].ids),['source'])
-  assert.equal(saved.at(-1).chats[0].messages.at(-1).model,'vision-specialist')
+  assert.equal(saved.at(-1).chats[0].messages.at(-1).model,'x')
 })
 
 test('web requests use only the current instruction and never leak into later model or project context', async () => {
@@ -329,16 +340,6 @@ test('web results and private addresses are displayed but kept out of saved hist
   assert.match(run('current().messages.at(-1).text'),/SECRET-PAGE-CONTENT/)
   assert.doesNotMatch(JSON.stringify(saved),/SECRET-PAGE-CONTENT|SECRET-TOKEN/)
 })
-test('a pasted browser pairing code is never queued for the chat or saved', async()=>{
-  const { get, sent, saved } = await fixture()
-  const code='54321.'+'a'.repeat(43)
-  get('#prompt').value='Мой код '+code
-  await get('#send').onclick()
-  assert.equal(sent.length,0)
-  assert.ok(!JSON.stringify(saved).includes(code))
-  assert.match(get('#toast').textContent,/расширени/)
-})
-
 test('auto search discloses Yandex and the selected model while typing without changing the existing hint', async () => {
   const {get,run}=await fixture()
   const existing=get('#hint').textContent
@@ -356,23 +357,30 @@ test('auto search discloses Yandex and the selected model while typing without c
   get('#prompt').oninput()
   assert.equal(get('#searchNotice').hidden,true)
 })
-test('search panel prefixes the existing draft without sending and is unavailable while pairing', async () => {
-  const {get,sent,run}=await fixture()
-  get('#prompt').value='салон красоты рядом'
-  get('#webPanel').showModal()
-  await get('#webSearch').onclick()
-  assert.equal(get('#prompt').value,'/search салон красоты рядом')
-  assert.equal(get('#webPanel').open,false)
-  assert.equal(sent.length,0)
-  await get('#webSearch').onclick()
-  assert.equal(get('#prompt').value,'/search салон красоты рядом')
-  run('browserPanel.reflect({state:"waiting"},true)')
-  assert.equal(get('#webSearch').disabled,true)
-  await get('#webSearch').onclick()
-  assert.equal(get('#webPanel').open,true)
-  run('browserPanel.reflect({state:"off"})')
-  assert.equal(get('#webSearch').disabled,false)
+test('renderer has no manual browser connection surfaces', () => {
+  const html=fs.readFileSync(path.resolve(__dirname,'..','index.html'),'utf8')
+  const css=fs.readFileSync(path.resolve(__dirname,'..','style.css'),'utf8')
+  assert.doesNotMatch(html,/id="web"|id="webPanel"|web-ui\.js|одноразовый код|расширение DEM/)
+  assert.doesNotMatch(css,/#web(?:Panel|State|Install|Stop|Feedback|Folder|[., ])/)
 })
+
+test('free Alice sends search and web tasks to the browser chat path without coaching', async () => {
+  for (const text of ['/search салон','/web Проанализируй страницу']) {
+    const {get,run,dem}=await fixture()
+    run("state.server=null;state.model=null;state.alice={mode:'free',helperId:'window'}")
+    const calls=[]
+    dem.coach=async()=>{assert.fail('web requests must not use coach')}
+    dem.chat=async args=>{calls.push(args);return {text:'OK',steps:[],done:true}}
+    get('#prompt').value=text
+    await get('#send').onclick()
+    assert.equal(calls.length,1)
+    assert.equal(calls[0].id,'alice-free')
+    assert.equal(calls[0].model,'alice-free')
+    assert.equal(calls[0].webRequest,true)
+    assert.deepEqual(JSON.parse(JSON.stringify(calls[0].history)),[{role:'user',content:text}])
+  }
+})
+
 test('auto search rejects attachments and retains the draft without calling chat', async () => {
   const {get,sent,run,saved}=await fixture()
   run('pending=[{name:"private.txt",text:"SECRET"}]')
@@ -550,8 +558,9 @@ test('window recipient is visible for direct search text and skipped advice pres
   run("state.alice={mode:'free',helperId:'window'};state.server=null;state.model=null")
   get('#prompt').value='/search прогноз погоды в Москве'
   run('searchNotice()')
-  assert.equal(get('#aliceNotice').hidden,false)
-  assert.match(get('#aliceNotice').textContent,/https:\/\/alice\.yandex\.ru\//)
+  assert.equal(get('#aliceNotice').hidden,true)
+  assert.equal(get('#searchNotice').hidden,false)
+  assert.match(get('#searchNotice').textContent,/https:\/\/alice\.yandex\.ru\//)
   run("state.server='local';state.model='x'")
   let primary
   dem.coach=async()=>({skip:true})
@@ -588,11 +597,11 @@ test('model picker can switch from Ollama to direct window and back without remo
   assert.equal(saved.at(-1).server,'local')
 })
 
-test('window model is available without profiles and never offered for a legacy implicit free setting', async () => {
+test('Alice is always selectable, legacy settings do not enable request improvement', async () => {
   const {run,get,dem,sent}=await fixture()
   run("state.alice={mode:'free'}")
   get('#model').onclick()
-  assert.doesNotMatch(get('#modelResults').innerHTML,/Алиса AI · бесплатно/)
+  assert.match(get('#modelResults').innerHTML,/Алиса AI · бесплатно/)
   let helper
   dem.coach=async args=>{helper=args;return {skip:true}}
   run('dialog.close()')
@@ -659,8 +668,8 @@ test('sidebar checkbox works without a profile and never requests external or pa
   assert.equal(sent.length,0)
   box.checked=false
   await box.onchange()
-  assert.equal(run('coachRoute(effectiveServer(),alicePrefs())'),undefined)
-  assert.equal(get('#model span').textContent,'Выбрать модель')
+  assert.equal(run('coachRoute(effectiveServer(),alicePrefs()).direct'),true)
+  assert.equal(get('#model span').textContent,'Алиса AI · бесплатно')
 })
 test('the checkbox has no settings and never changes the independently selected Alice Pro',async()=>{
   const {run,get,saved,dem}=await fixture()
@@ -794,4 +803,88 @@ test('Alice prompt appears during repaint without resetting an expanded disclosu
   assert.equal(slot.children[0], disclosure)
   assert.equal(disclosure.open, true)
   assert.equal(disclosure.children[1].textContent, 'Точная подсказка')
+})
+
+test('free Alice is the default even when the helper is off and hands a search proposal to Studio only',async()=>{
+  const {run,get,dem,sent,saved}=await fixture()
+  run('profiles=[];state.server=null;state.model=null;state.alice={mode:"off"};update();window.demStudio={open:(files,data)=>{window.proposal=data}}')
+  assert.equal(get('#model span').textContent,'Алиса AI · бесплатно')
+  assert.equal(get('#aliceQuick').checked,false)
+  let request
+  dem.studio=async args=>{
+    request=args
+    return {text:'Поищем фото?',offer:{token:'one-use-token',queries:['Mount Etna']}}
+  }
+  get('#prompt').value='/pptx Два слайда о вулкане'
+  await get('#send').onclick()
+  assert.equal(request.action,'compose')
+  assert.equal(request.profile,'alice-free')
+  assert.equal(run('window.proposal.response.offer.queries[0]'),'Mount Etna')
+  assert.equal(run('window.proposal.mode'),'deck')
+  assert.doesNotMatch(JSON.stringify(saved.at(-1)),/one-use-token|Mount Etna/)
+  assert.equal(sent.length,0)
+})
+
+test('welcome offers studio modes without connection promotions in either profile state', async () => {
+  const { get, run, sent } = await fixture()
+  const source = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8')
+  const welcome = source.slice(source.indexOf('<div id="welcome"'), source.indexOf('<div id="messages"'))
+  assert.match(welcome, /Создать или редактировать презентацию/)
+  assert.match(welcome, /Создать или найти фото или картинку/)
+  assert.doesNotMatch(welcome, /Подключить|Ollama|Облачные модели|ключ/)
+  assert.match(welcome, /title="Поиск в Яндексе"/)
+  get('#new').onclick()
+  for (const connected of [true, false]) {
+    if (!connected) run('state.server = undefined; render()')
+    assert.equal(get('#welcome').hidden, false)
+    run('window.demStudio={open:(items, options)=>{window.welcomeOpened={items,mode:options.mode}}}')
+    for (const mode of ['deck', 'image']) {
+      get('#welcome-' + mode).onclick()
+      assert.equal(run('window.welcomeOpened.mode'), mode)
+      assert.equal(run('window.welcomeOpened.items.length'), 0)
+    }
+  }
+  assert.equal(sent.length, 0)
+})
+
+test('welcome capability shortcuts prepare real actions without submitting a prompt', async () => {
+  const { get, run, sent, dem } = await fixture()
+  let picks = 0
+  dem.pick = async () => { picks++; return [] }
+  await get('#welcome-files').onclick()
+  assert.equal(picks, 1)
+  get('#project').hidden = true
+  get('#welcome-project').onclick()
+  assert.equal(get('#project').hidden, false)
+  get('#prompt').value = 'погода'
+  get('#welcome-search').onclick()
+  get('#welcome-search').onclick()
+  assert.equal(get('#prompt').value, '/search погода')
+  get('#welcome-terminal').onclick()
+  assert.equal(get('#terminal').hidden, false)
+  get('#prompt').value = 'черновик'
+  get('#welcome-code').onclick()
+  assert.equal(get('#prompt').value, 'Помоги реализовать черновик')
+  get('#prompt').value = 'абзац'
+  get('#welcome-text').onclick()
+  get('#welcome-text').onclick()
+  assert.equal(get('#prompt').value, 'Отредактируй текст:\nабзац')
+  assert.equal(sent.length, 0)
+})
+
+
+test('free Alice search discloses Yandex and Alice before sending with helper on or off', async () => {
+  for (const mode of ['free','off']) {
+    const {get,run,sent}=await fixture()
+    run(`state.server=null;state.model=null;state.alice={mode:'${mode}',helperId:'window'}`)
+    get('#prompt').value='/search прогноз погоды'
+    get('#prompt').oninput()
+    assert.equal(get('#searchNotice').hidden,false)
+    assert.match(get('#searchNotice').textContent,/Яндекс получит запрос/)
+    assert.match(get('#searchNotice').textContent,/бесплатн.*Алис/)
+    assert.match(get('#searchNotice').textContent,/https:\/\/alice\.yandex\.ru\//)
+    assert.match(get('#searchNotice').textContent,/запрос и выдачу/)
+    assert.equal(get('#aliceNotice').hidden,true)
+    assert.equal(sent.length,0)
+  }
 })

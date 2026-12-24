@@ -1,266 +1,239 @@
 'use strict'
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const fs = require('node:fs')
-const path = require('node:path')
-const vm = require('node:vm')
+const { EventEmitter } = require('node:events')
 const { randomUUID } = require('node:crypto')
-const { runWeb } = require('../web-agent')
+const { createWebSession } = require('../web-session')
 
-// Run the actual session and planning code. Replace only the OS integration,
-// the local HTTP bridge (whose protocol has its own integration tests), and the model.
-const filename = path.resolve(__dirname, '../web-session.js')
-const loadSession = vm.runInThisContext(`(function (require, module, exports) { ${fs.readFileSync(filename, 'utf8')}\n})`, { filename })
-const source = { id: 'fixture', type: 'openai', url: 'https://model.invalid/v1', name: 'Test model', models: ['test'] }
 const site = 'https://example.test/menu'
-
-function deferred() {
-  let resolve
-  const promise = new Promise(done => { resolve = done })
-  return { promise, resolve }
-}
-
-async function until(predicate) {
-  for (let i = 0; i < 100; i++) {
-    if (predicate()) return
-    await new Promise(resolve => setImmediate(resolve))
-  }
-  assert.ok(predicate(), 'expected asynchronous action did not occur')
-}
+const link = 'https://next.test/about'
+const free = { profile:'alice-free', model:'alice-free' }
+const pageId = randomUUID()
+const next = () => new Promise(resolve => setImmediate(resolve))
 
 function fixture(t, options = {}) {
-  let bridgeState = { state: 'off' }, notify, sequence = 0, clipboardText = '', clears = 0, reads = 0
-  const calls = { asks: [], opened: [], model: [], requests: [], events: [], writes: [], signals: [] }
-  function transition(next) {
-    bridgeState = next
-    notify(next)
-  }
-  const bridge = {
-    status: () => ({ ...bridgeState }),
-    async start() {
-      bridge.stop()
-      sequence++
-      const code = `${54320 + sequence}.${String(sequence).repeat(43)}`
-      transition({ state: 'waiting' })
-      return code
-    },
-    stop() {
-      if (bridgeState.state !== 'off') transition({ state: 'off' })
-    },
-    pair(url) {
-      assert.equal(bridgeState.state, 'waiting')
-      transition({ state: 'connected', url, title: 'Menu' })
-    },
-    async request(command, signal) {
-      assert.equal(bridgeState.state, 'connected')
-      signal.throwIfAborted()
-      calls.requests.push(command)
-      return {
-        url: bridgeState.url, title: 'Menu', text: 'Example page text', pageId: randomUUID(),
-        elements: [{ id: '1', label: 'Menu', kind: 'link', href: new URL('details', bridgeState.url).href }],
-      }
+  const views = [], scopes = [], loads = [], asks = [], prompts = [], commands = []
+  const session = {
+    fromPartition(name, settings) {
+      const scope = Object.assign(new EventEmitter(), {
+        name, settings,
+        async resolveHost(host) {
+          const addresses = options.addresses?.(host) || ['93.184.216.34']
+          return {endpoints:addresses.map(address => ({address}))}
+        },
+        setPermissionRequestHandler(handler) { this.permission = handler },
+        setPermissionCheckHandler(handler) { this.check = handler },
+        setDevicePermissionHandler(handler) { this.device = handler },
+        webRequest:{onBeforeRequest(handler) { scope.filter = handler }},
+        async clearStorageData() { this.cleared = true },
+      })
+      scopes.push(scope)
+      return scope
     },
   }
-  const exports = { exports: {} }
-  const stubs = {
-    './web-bridge': { createBridge({ onChange }) { notify = onChange; return bridge } },
-    './web-install': { exportExtension: async () => '/synthetic/extension' },
-    './web-agent': { runWeb(deps, input, signal) {
-      calls.signals.push(signal)
-      return runWeb({ ...deps, modelChat: async (account, messages) => {
-        calls.model.push({ account, messages })
-        return { content: options.reply || '{"answer":"Example page"}' }
-      } }, input, signal)
-    } },
+  class WebContentsView {
+    constructor({ webPreferences }) {
+      views.push(this)
+      this.prefs = webPreferences
+      const wc = this.webContents = Object.assign(new EventEmitter(), {
+        setWindowOpenHandler(handler) { this.popup = handler },
+        setAudioMuted(value) { this.muted = value },
+        setFrameRate() {},
+        enableDeviceEmulation(size) { this.size = size.viewSize },
+        isDestroyed: () => !!wc.dead,
+        close() { this.dead = true; this.emit('destroyed') },
+        isLoadingMainFrame: () => false,
+        getURL: () => wc.url, getTitle: () => 'Меню',
+        async loadURL(url) {
+          loads.push(url)
+          wc.url = options.redirect || url
+          wc.emit('dom-ready')
+          return options.load?.(wc)
+        },
+        async executeJavaScriptInIsolatedWorld(world, scripts) {
+          assert.ok(world > 0)
+          assert.equal(scripts.length,1)
+          assert.match(scripts[0].code,/function demPage/)
+          const action = scripts[0].code.includes('"action":"inspect"') ? 'inspect' : 'click'
+          commands.push(action)
+          if (action === 'click') return { href: options.substitute || link }
+          return {url:wc.url,pageId,title:'Меню',text:'Чай',elements:[{kind:'link',id:'1',label:'О нас',href:link}]}
+        },
+      })
+    }
+    setBounds(bounds) { this.bounds = bounds }
   }
-  loadSession(name => {
-    assert.ok(Object.hasOwn(stubs, name), `unexpected dependency: ${name}`)
-    return stubs[name]
-  }, exports, exports.exports)
-  const session = exports.exports.createWebSession({
-    dir: '/synthetic',
-    accounts: { visible: () => [source], active: async () => source },
-    ask: async (details, signal) => {
-      calls.asks.push({ details, signal })
-      return options.ask ? options.ask(details, signal) : true
-    },
-    shell: { openExternal: async url => { calls.opened.push(url); return options.open?.(url, bridge) } },
-    clipboard: {
-      readText() { reads++; return clipboardText },
-      clear() { clears++; clipboardText = '' },
-      writeText(value) { calls.writes.push(value); clipboardText = value },
-    },
-    emit: data => calls.events.push(data),
+  const web = createWebSession({
+    WebContentsView, session, accounts:{visible:()=>[]},
+    ask:async (details,signal) => { asks.push(details); return options.ask?.(details, signal) ?? true },
+    askAlice:async text => { prompts.push(text); return options.answers?.shift() || '{"answer":"Чай"}' },
+    emit:()=>{},
   })
-  t.after(() => session.stop())
-  const state = () => session.control({ action: 'status' })
-  const copy = () => session.control({ action: 'copy' })
-  const pair = async (url = site) => { await copy(); bridge.pair(url) }
-  const run = (text, signal = new AbortController().signal) => session.run({ text, profile: source.id, model: 'test' }, signal)
-  return { session, calls, state, copy, pair, run, bridge, text: () => clipboardText,
-    replaceClipboard(value) { clipboardText = value }, clears: () => clears, reads: () => reads }
+  t.after(() => web.stop())
+  const run = (text,signal=new AbortController().signal) => web.run({...free,text},signal)
+  const open = () => run('Открой сайт ' + site)
+  return {web,run,open,views,scopes,loads,asks,prompts,commands}
 }
 
-test('pairing code is available only through the clipboard and is cleared when connected', async t => {
-  const f = fixture(t)
-  assert.deepEqual(await f.state(), { state: 'off' })
-  assert.deepEqual(await f.copy(), { state: 'waiting' })
-  const code = f.text()
-  assert.match(code, /^\d{5}\.[A-Za-z0-9_-]{43}$/)
-  assert.deepEqual(await f.copy(), { state: 'waiting' })
-  assert.equal(f.text(), code)
-  assert.equal(f.clears(), 0)
-  f.bridge.pair(site)
-  assert.equal(f.text(), '')
-  assert.equal(f.clears(), 1)
-  assert.deepEqual(await f.state(), { state: 'connected', site: 'https://example.test' })
-  assert.ok(!JSON.stringify(f.calls.events).includes(code))
+test('open creates only a detached, sandboxed Chromium guest without an extension or OS credentials',async t=>{
+  const f=fixture(t)
+  const result=await f.open()
+  assert.match(result.text,/фонов/i)
+  assert.doesNotMatch(result.text,/расширени|подключите/i)
+  assert.equal(f.web.control,undefined)
+  assert.deepEqual(f.loads,[site])
+  assert.equal(f.prompts.length,0)
+  const [v]=f.views, [scope]=f.scopes
+  assert.ok(!scope.name.startsWith('persist:'))
+  assert.equal(scope.settings.cache,false)
+  assert.equal(v.prefs.session,scope)
+  for(const key of ['sandbox','contextIsolation','webSecurity','offscreen','disableDialogs']) assert.equal(v.prefs[key],true,key)
+  assert.equal(v.prefs.nodeIntegration,false)
+  assert.equal(v.prefs.webviewTag,false)
+  assert.equal(v.prefs.preload,undefined)
+  assert.ok(v.bounds.width && v.webContents.size.height)
+  assert.equal(v.webContents.muted,true)
+  assert.equal(v.webContents.popup().action,'deny')
+  assert.equal(scope.check(),false)
+  assert.equal(scope.device(),false)
+  scope.permission(null,'camera',ok=>assert.equal(ok,false))
+  let prevented=0
+  scope.emit('will-download',{preventDefault(){prevented++}})
+  v.webContents.emit('login',{preventDefault(){prevented++}}, {}, {}, ()=>{prevented++})
+  assert.equal(prevented,3)
+  f.web.stop()
+  assert.equal(v.webContents.dead,true)
+  assert.equal(scope.cleared,true)
 })
 
-test('pairing and disconnect preserve clipboard text that the owner copied afterward', async t => {
-  const f = fixture(t)
-  await f.copy()
-  f.replaceClipboard('owner clipboard')
-  f.bridge.pair(site)
-  assert.equal(f.text(), 'owner clipboard')
-  assert.equal(f.clears(), 0)
-  await f.copy()
-  f.replaceClipboard('other clipboard text')
-  assert.deepEqual(await f.session.control({ action: 'stop' }), { state: 'off' })
-  assert.equal(f.text(), 'other clipboard text')
-  assert.equal(f.clears(), 0)
+test('the web guest blocks unapproved cross-site navigation, unsafe URLs and local subrequests',async t=>{
+  const f=fixture(t)
+  await f.open()
+  const check=(url,resourceType='mainFrame')=>new Promise(resolve=>
+    f.scopes[0].filter({url,resourceType},result=>resolve(result.cancel)))
+  assert.equal(await check(site),false)
+  assert.equal(await check('https://cdn.example.test/photo.jpg','image'),false)
+  assert.equal(await check(link),true)
+  for (const url of ['file:///private','mailto:a@example.com','https://user:pass@example.test/page',
+    'http://localhost:11434/api/tags','http://[::1]/','http://0.0.0.0/','http://192.168.0.2/','http://[::ffff:7f00:1]/']) {
+    assert.equal(await check(url,'image'),true,url)
+  }
+  for(const event of ['will-navigate','will-redirect']){
+    let prevented=false
+    f.views[0].webContents.emit(event,{preventDefault(){prevented=true}},link)
+    assert.equal(prevented,true)
+  }
 })
-
-test('stop removes its own code and a new pairing uses a different one', async t => {
-  const f = fixture(t)
-  await f.copy()
-  const first = f.text()
-  await f.session.control({ action: 'stop' })
-  assert.equal(f.text(), '')
-  assert.equal(f.clears(), 1)
-  await f.copy()
-  assert.notEqual(f.text(), first)
-  const next = f.text()
-  f.bridge.stop() // expiration or extension-side termination while waiting
-  assert.equal(f.text(), '')
-  assert.equal(f.clears(), 2)
-  assert.ok(!JSON.stringify(f.calls.events).includes(next))
+test('follow-up requests use the same page, with separate approval for every share and click',async t=>{
+  const f=fixture(t,{answers:['{"click":"1"}','{"answer":"О нас"}']})
+  await f.open()
+  const answer=await f.run('/web Нажми «О нас» и опиши страницу')
+  assert.equal(answer.text,'О нас')
+  assert.deepEqual(f.loads,[site,link])
+  assert.deepEqual(f.commands,['inspect','click','inspect'])
+  assert.deepEqual(f.asks.map(a=>a.web),['open','share','click','share'])
+  assert.equal(f.asks[3].site,'https://next.test')
+  assert.match(f.asks[1].server,/alice.yandex.ru/)
+  assert.equal(f.prompts.length,2)
+  assert.equal(f.views.length,1)
 })
-
-test('parent cancellation during open consent aborts the dialog and prevents late approval from opening a site', async t => {
-  const decision = deferred()
-  const f = fixture(t, { ask: () => decision.promise })
-  await f.pair()
+test('a different link cannot replace the approved one',async t=>{
+  const f=fixture(t,{answers:['{"click":"1"}'],substitute:'https://other.invalid/'})
+  await assert.rejects(f.run('/web открой '+site+' и нажми «О нас»'),/нажатие/i)
+  assert.deepEqual(f.loads,[site])
+  assert.equal(f.prompts.length,1)
+})
+test('a new address retires the previous session and a cross-site redirect is rejected',async t=>{
+  const options={}, f=fixture(t,options)
+  await f.open()
+  options.redirect='https://substitute.test/'
+  await assert.rejects(f.run('/web открой '+link+' и прочитай страницу'),/сайт|адрес|страниц/i)
+  assert.equal(f.views.length,2)
+  assert.ok(f.views.every(v=>v.webContents.dead))
+  assert.ok(f.scopes.every(s=>s.cleared))
+  assert.equal(f.prompts.length,0)
+  await assert.rejects(f.run('/web прочитай страницу'),/укажите адрес/i)
+})
+test('no URL without a current page gives actionable help instead of waiting for a code',async t=>{
+  const f=fixture(t)
+  await assert.rejects(f.run('/web прочитай страницу'),/укажите адрес/i)
+  assert.equal(f.views.length,0)
+  assert.equal(f.prompts.length,0)
+})
+test('cancellation during the opening prompt prevents a late approval from opening a site',async t=>{
   const controller = new AbortController()
-  const running = f.run('/web открой https://example.test/', controller.signal)
-  const rejected = assert.rejects(running, /остановлено/i)
-  await until(() => f.calls.asks.length === 1)
-  assert.equal(f.calls.asks[0].details.web, 'open')
+  const f=fixture(t,{ask(){controller.abort();return true}})
+  await assert.rejects(f.run('Открой сайт '+site,controller.signal),/Остановлено/)
+  assert.deepEqual(f.loads,[])
+})
+test('abort closes a hung guest immediately and does not send its content',async t=>{
+  const f=fixture(t,{load:()=>new Promise(()=>{})})
+  const controller=new AbortController()
+  const result=f.run('Открой сайт '+site,controller.signal)
+  await next()
+  assert.equal(f.views.length,1)
   controller.abort()
-  assert.equal(f.calls.asks[0].signal.aborted, true)
-  assert.deepEqual(await f.state(), { state: 'off' })
-  decision.resolve(true)
-  await rejected
-  assert.deepEqual(f.calls.opened, [])
-  assert.deepEqual(f.calls.model, [])
+  await assert.rejects(result,/Остановлено/)
+  assert.equal(f.views[0].webContents.dead,true)
+  assert.equal(f.scopes[0].cleared,true)
+  assert.equal(f.prompts.length,0)
+})
+test('stop while reviewing the data prevents transfer to the model',async t=>{
+  const f=fixture(t,{ask:({web})=>{if(web==='share') f.web.stop(); return true}})
+  await assert.rejects(f.run('/web открой '+site+' и прочитай страницу'),/Остановлено/)
+  assert.equal(f.prompts.length,0)
+  assert.equal(f.views[0].webContents.dead,true)
+})
+test('a renderer crash while reviewing a click prevents the click',async t=>{
+  const f=fixture(t,{answers:['{"click":"1"}'],ask:({web})=>{
+    if(web==='click') f.views[0].webContents.emit('render-process-gone')
+    return true
+  }})
+  await assert.rejects(f.run('/web открой '+site+' и нажми «О нас»'),/страниц|процесс|браузер/i)
+  assert.deepEqual(f.commands,['inspect'])
+  assert.equal(f.views[0].webContents.dead,true)
+})
+test('the guest expires after 15 minutes without a browser task',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const f=fixture(t)
+  await f.open()
+  t.mock.timers.tick(15*60*1000)
+  assert.equal(f.views[0].webContents.dead,true)
+  await assert.rejects(f.run('/web прочитай страницу'),/укажите адрес/i)
+})
+test('free Alice is never sent recognizable secrets and is not substituted for an unavailable account',async t=>{
+  const f=fixture(t)
+  await f.open()
+  await assert.rejects(f.run('/web прочитай страницу, пароль: abc123'),/секрет/i)
+  await assert.rejects(f.web.run({profile:'lost',model:'other',text:'/web прочитай страницу'},new AbortController().signal),/модель/i)
+  assert.equal(f.prompts.length,0)
 })
 
-test('stop during share consent aborts the task before any page contents reach a model', async t => {
-  const decision = deferred()
-  const f = fixture(t, { ask: () => decision.promise })
-  await f.pair()
-  const running = f.run('/web прочитай вкладку')
-  const rejected = assert.rejects(running, /остановлено/i)
-  await until(() => f.calls.asks.length === 1)
-  assert.equal(f.calls.asks[0].details.web, 'share')
-  await assert.rejects(f.copy(), /завершите задание/i)
-  assert.deepEqual(await f.session.control({ action: 'stop' }), { state: 'off' })
-  assert.equal(f.calls.asks[0].signal.aborted, true)
-  decision.resolve(true)
-  await rejected
-  assert.deepEqual(f.calls.model, [])
-  assert.deepEqual(f.calls.requests.map(command => command.action), ['inspect'])
+test('DNS checks block private endpoints, mixed answers and failed lookups, including subresources',async t=>{
+  let answers
+  const f=fixture(t,{addresses(host) {
+    assert.equal(host,'assets.example.test')
+    if(!answers) throw Error('DNS')
+    return answers
+  }})
+  await f.open()
+  const check=()=>new Promise(resolve=>f.scopes[0].filter(
+    {url:'https://assets.example.test/image',resourceType:'image'},result=>resolve(result.cancel)))
+  for(const addresses of [null,[],['127.0.0.1'],['::1'],['169.254.169.254'],
+    ['93.184.216.34','192.168.0.2'],['fd12::2'],['::ffff:7f00:1'],['0.0.0.0']]) {
+    answers=addresses
+    assert.equal(await check(),true,JSON.stringify(addresses))
+  }
+  answers=['93.184.216.34','2606:2800:220:1:248:1893:25c8:1946']
+  assert.equal(await check(),false)
 })
-
-test('extension disconnect during click consent aborts the task and prevents the approved click', async t => {
-  const decision = deferred()
-  const f = fixture(t, {
-    reply: '{"click":"1"}',
-    ask: details => details.web === 'click' ? decision.promise : true,
-  })
-  await f.pair()
-  const running = f.run('/web нажми «Меню»')
-  const rejected = assert.rejects(running, /вкладка отключена/i)
-  await until(() => f.calls.asks.some(call => call.details.web === 'click'))
-  assert.equal(f.calls.model.length, 1)
-  f.bridge.stop()
-  assert.equal(f.calls.asks.at(-1).signal.aborted, true)
-  decision.resolve(true)
-  await rejected
-  assert.deepEqual(f.calls.requests.map(command => command.action), ['inspect'])
-  assert.deepEqual(await f.state(), { state: 'off' })
-})
-
-test('a task awaiting pairing can copy a code, and cancellation clears it and wakes up the task', async t => {
-  const f = fixture(t)
-  const controller = new AbortController()
-  const running = f.run('/web прочитай вкладку', controller.signal)
-  const rejected = assert.rejects(running, /остановлено/i)
-  await until(() => f.calls.events.some(event => event.pairWeb))
-  assert.deepEqual(await f.copy(), { state: 'waiting' })
-  assert.notEqual(f.text(), '')
-  controller.abort()
-  await rejected
-  assert.deepEqual(await f.state(), { state: 'off' })
-  assert.equal(f.text(), '')
-  assert.deepEqual(f.calls.requests, [])
-})
-
-test('opening a new requested site replaces the old pairing without aborting the current run', async t => {
-  const f = fixture(t)
-  await f.pair()
-  const previous = f.calls.writes.at(-1)
-  const target = 'https://other.test/menu'
-  const running = f.run(`/web открой ${target} и прочитай страницу`)
-  await until(() => f.calls.events.some(event => event.pairWeb))
-  assert.deepEqual(f.calls.opened, [target])
-  assert.equal(f.calls.signals.at(-1).aborted, false)
-  await f.copy()
-  assert.notEqual(f.text(), previous)
-  f.bridge.pair(target)
-  assert.deepEqual(await running, { text: 'Example page' })
-  assert.equal(f.text(), '')
-  assert.deepEqual(await f.state(), { state: 'connected', site: 'https://other.test' })
-  assert.equal(f.calls.model.length, 1)
-})
-
-
-test('an old tab disconnecting while openExternal is still resolving cannot cancel the new pairing', async t => {
-  const f = fixture(t, { open: (_url, bridge) => bridge.stop() })
-  await f.pair()
-  const target = 'https://other.test/menu'
-  const running = f.run(`/web открой ${target} и прочитай страницу`)
-  let error
-  void running.catch(failure => { error = failure })
-  await until(() => error || f.calls.events.some(event => event.pairWeb))
-  assert.equal(error, undefined, 'opening a new site must not be aborted by the previous tab disconnecting')
-  assert.equal(f.calls.signals.at(-1).aborted, false)
-  await f.copy()
-  f.bridge.pair(target)
-  assert.deepEqual(await running, { text: 'Example page' })
-  assert.equal(f.calls.model.length, 1)
-})
-
-test('stopping a task before its code was copied never reads the owner clipboard', async t => {
-  const f = fixture(t)
-  f.replaceClipboard('private clipboard text')
-  const running = f.run('/web прочитай вкладку')
-  const rejected = assert.rejects(running, /остановлено/i)
-  await until(() => f.calls.events.some(event => event.pairWeb))
-  assert.deepEqual(f.calls.writes, [])
-  await f.session.control({ action: 'stop' })
-  await rejected
-  assert.equal(f.text(), 'private clipboard text')
-  assert.equal(f.reads(), 0)
-  assert.equal(f.clears(), 0)
+test('a follow-up request pauses the page expiry timer while the user reviews a snapshot',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const f=fixture(t,{ask:({web})=>{if(web==='share') t.mock.timers.tick(2000);return true}})
+  await f.open()
+  t.mock.timers.tick(15*60*1000-1000)
+  assert.equal((await f.run('/web прочитай страницу')).text,'Чай')
+  assert.equal(f.views[0].webContents.dead,undefined)
+  t.mock.timers.tick(15*60*1000)
+  assert.equal(f.views[0].webContents.dead,true)
 })

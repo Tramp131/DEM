@@ -2,6 +2,37 @@
 ;(() => {
   // The same schematic renderer is used by Studio and the offline PDF export.
   // It only consumes the inspected slide; loading arbitrary image URLs is forbidden.
+  function previewFont(ctx, element, width, height, desired) {
+    // Match PowerPoint's shrink-to-fit for short text. An estimated character
+    // count misses word breaks and the different widths of Cyrillic letters.
+    if (element.text.length > 420) return desired
+    const paragraphs = element.text.split(/\r?\n/).map(line => line.split(/\s+/))
+    let size = desired
+    for (let pass = 0; pass < 9; pass++) {
+      const padding = Math.min(width * .04, size * .16)
+      const available = width - 2 * padding
+      ctx.font = (element.bold ? 'bold ' : '') + size + 'px Arial, sans-serif'
+      let lines = 0, fits = true
+      for (const words of paragraphs) {
+        let line = ''
+        lines++
+        for (const word of words) {
+          const next = line ? line + ' ' + word : word
+          if (ctx.measureText(next).width <= available) line = next
+          else {
+            if (ctx.measureText(word).width > available) { fits = false; break }
+            line = word
+            lines++
+          }
+        }
+        if (!fits) break
+      }
+      if (fits && padding + size * (1 + (lines - 1) * 1.18) <= height) break
+      size = Math.max(1, size * .92)
+    }
+    return size
+  }
+
   async function drawStudioSlide(canvas, preview) {
     const ctx = canvas.getContext('2d')
     const width = canvas.width, height = canvas.height
@@ -31,13 +62,13 @@
         })
         if (loaded) ctx.drawImage(image, x, y, w, h)
       } else if (element.type === 'text' && element.text) {
-        const font = Math.max(1, (Number(element.fontSize) || 20) * height / points)
+        ctx.save()
+        const font = previewFont(ctx, element, w, h, Math.max(1, (Number(element.fontSize) || 20) * height / points))
         const lineHeight = font * 1.18
         const padding = Math.min(w * .04, font * .16)
         const maxWidth = w - padding * 2
         let top = y + padding
         const lastTop = y + h - font
-        ctx.save()
         ctx.beginPath()
         ctx.rect(x, y, w, h)
         ctx.clip()
@@ -79,11 +110,25 @@
     }
   }
 
-  const items = new Map(), analysisResults = new Map()
-  let ui, selectedId = '', compareId = '', slideIndex = 0, preview, mode = 'manual'
+  const items = new Map()
+  const imageSources = new Map()
+  const maxPromptLength = 32000
+  const maxAttachments = 8
+  const maxSearchQueryLength = 100
+  const modes = { deck: { label: 'Презентации', kind: 'pptx' }, image: { label: 'Изображения', kind: 'image' } }
+  const conversations = Object.fromEntries(Object.keys(modes).map(key => [key, {
+    id: '', compareId: '', slide: 0, prompt: '', model: 'alice-free', images: new Set(), messages: [], context: [],
+    pending: null,
+  }]))
+  let ui, mode = 'deck', preview
   let openSerial = 0, previewSerial = 0, previewInFlight = false, previewQueue = Promise.resolve(), activeJob = null
-  let draft = [{}], draftIndex = 0, draftTheme = '#ff976e'
-  let draftControls = null
+
+  const thread = () => conversations[mode]
+  const current = () => items.get(thread().id)
+  const modeOf = item => item.kind === 'image' ? 'image' : 'deck'
+  const targetInUse = id => Object.values(conversations).some(({ pending }) =>
+    pending && (pending.id === id || pending.images.includes(id)))
+  const isImageData = value => typeof value === 'string' && /^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(value)
 
   function make(tag, className = '', text) {
     const element = document.createElement(tag)
@@ -98,6 +143,64 @@
     b.onclick = action
     return b
   }
+  // Native modal focus containment and Escape cancellation keep the board untouched.
+  let choicePreview
+  function openChoicePreview(options, initial, heading, choose, opener) {
+    if (!choicePreview) {
+      choicePreview = make('dialog', 'stu-choice-preview')
+      choicePreview.id = 'stu-choice-preview'
+      choicePreview.setAttribute('aria-labelledby', 'stu-choice-preview-title')
+      ui.dialog.append(choicePreview)
+    }
+    const dialog = choicePreview
+    const scroll = ui.board.scrollTop
+    const close = () => {
+      dialog.close()
+      dialog.oncancel = dialog.onkeydown = null
+      dialog.replaceChildren()
+      opener.focus({ preventScroll: true })
+      ui.board.scrollTop = scroll
+    }
+    let position = initial
+    const title = make('h3')
+    title.id = 'stu-choice-preview-title'
+    title.textContent = heading
+    const photo = make('img')
+    photo.id = 'stu-choice-preview-image'
+    const caption = make('p')
+    caption.id = 'stu-choice-preview-position'
+    caption.setAttribute('aria-live', 'polite')
+    const previous = button('stu-choice-preview-prev', '← Предыдущая', () => move(-1))
+    const next = button('stu-choice-preview-next', 'Следующая →', () => move(1))
+    const select = button('stu-choice-preview-select', 'Выбрать для слайда', () => { choose(position); close() }, 'stu-primary')
+    const dismiss = button('stu-choice-preview-close', 'Закрыть', close)
+    function render() {
+      const asset = options[position]
+      photo.removeAttribute('src')
+      photo.hidden = !isImageData(asset.preview)
+      if (!photo.hidden) photo.src = asset.preview
+      photo.alt = asset.title || 'Изображение'
+      caption.textContent = `${position + 1} из ${options.length} · ${asset.title || 'Изображение'}` +
+        (photo.hidden ? ' · Превью недоступно' : '')
+      previous.disabled = position === 0
+      next.disabled = position === options.length - 1
+    }
+    function move(step) {
+      position = Math.max(0, Math.min(options.length - 1, position + step))
+      render()
+    }
+    dialog.replaceChildren(title, photo, caption, controls(previous, next, select, dismiss))
+    dialog.oncancel = event => { event.preventDefault(); close() }
+    dialog.onkeydown = event => {
+      if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+        event.preventDefault()
+        move(event.key === 'ArrowLeft' ? -1 : 1)
+      }
+    }
+    render()
+    dialog.showModal()
+    dismiss.focus()
+  }
   function controls(...children) {
     const row = make('div', 'stu-controls')
     row.append(...children)
@@ -108,15 +211,6 @@
     const row = make('label', 'stu-field')
     row.append(make('span', '', name), element)
     return row
-  }
-  function input(id, value = '', type = 'text', placeholder = '') {
-    const element = make('input')
-    element.id = id
-    element.type = type
-    element.value = value
-    element.placeholder = placeholder
-    element.autocomplete = 'off'
-    return element
   }
   function textarea(id, value = '', placeholder = '', rows = 3) {
     const element = make('textarea')
@@ -139,21 +233,6 @@
     return element
   }
   function fieldset() { return make('fieldset', 'stu-fieldset') }
-  function section(title, ...children) {
-    const block = make('section', 'stu-section')
-    block.append(make('h4', '', title), ...children)
-    return block
-  }
-  function expandable(title, ...children) {
-    const block = make('details', 'stu-section')
-    block.append(make('summary', '', title), ...children)
-    return block
-  }
-  const current = () => items.get(selectedId)
-  const imageChoices = () => [...items.values()].filter(item => item.kind === 'image')
-    .map(item => [item.id, item.name])
-  const availableProfiles = kind => (typeof profiles === 'undefined' ? [] : profiles).filter(p => !p.signedOut && !p.planDisabled &&
-    (kind === 'generate' ? p.type === 'openai' : ['openai', 'ollama', 'anthropic', 'responses'].includes(p.type)))
   function report(message = '', error = false) {
     ui.status.textContent = message
     ui.status.setAttribute('data-error', String(error))
@@ -183,8 +262,6 @@
     if (item.kind === 'image') return `${item.width} × ${item.height} · ${item.mime?.split('/').at(-1)?.toUpperCase() || 'Изображение'}`
     return `Слайдов — ${item.count || '?'} · PPTX`
   }
-  function defaultMode(item) { return item?.kind === 'image' ? 'image' : item ? 'slides' : 'manual' }
-
   function init() {
     if (ui) return
     const dialog = make('dialog')
@@ -194,14 +271,31 @@
     const title = make('div', 'stu-title')
     const heading = make('h2', '', 'Студия')
     heading.id = 'stu-title'
-    title.append(heading, make('small', '', 'Презентации и изображения'))
+    title.append(heading)
+    const tabs = make('div', 'stu-tabs')
+    tabs.id = 'stu-tabs'
+    tabs.setAttribute('role', 'tablist')
+    tabs.setAttribute('aria-label', 'Тип документа')
+    for (const [key, config] of Object.entries(modes)) {
+      const tab = button('stu-tab-' + key, config.label, () => switchMode(key))
+      tab.setAttribute('role', 'tab')
+      tab.setAttribute('aria-controls', 'stu-workspace')
+      tab.addEventListener('keydown', event => {
+        if (activeJob || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return
+        event.preventDefault()
+        const next = event.key === 'Home' ? 'deck' : event.key === 'End' ? 'image' : mode === 'deck' ? 'image' : 'deck'
+        switchMode(next)
+        tabs.children[next === 'deck' ? 0 : 1].focus()
+      })
+      tabs.append(tab)
+    }
     const pick = button('stu-pick', 'Открыть файл', pickItems, 'stu-border')
-    const newFile = button('stu-new', 'Новая презентация', newDocument, 'stu-border')
-    const settings = button('stu-settings', 'Настройки', () => switchMode('settings'))
     const close = button('stu-close', 'Закрыть', closeDialog)
-    top.append(title, controls(pick, newFile, settings, close))
+    top.append(title, tabs, controls(pick, close))
 
     const workspace = make('div', 'stu-workspace')
+    workspace.id = 'stu-workspace'
+    workspace.setAttribute('role', 'tabpanel')
     const library = make('section', 'stu-library')
     const documents = make('div', 'stu-document-list')
     const versions = make('div', 'stu-version-list')
@@ -216,12 +310,13 @@
     const back = button('stu-back', '‹', () => navigate(-1), 'stu-border')
     back.setAttribute('aria-label', 'Предыдущий слайд')
     const count = make('span', 'stu-count')
+    count.id = 'stu-count'
     const next = button('stu-next', '›', () => navigate(1), 'stu-border')
     next.setAttribute('aria-label', 'Следующий слайд')
     const pageControls = controls(back, count, next)
     const compare = select('stu-compare', [['', 'Без сравнения']])
     compare.setAttribute('aria-label', 'Сравнить с версией')
-    compare.onchange = () => { compareId = compare.value; return refreshPreview(true) }
+    compare.onchange = () => { thread().compareId = compare.value; return refreshPreview() }
     const compareWrap = label('Сравнить с', compare)
     previewBar.append(pageControls, compareWrap)
     const actions = make('div', 'stu-doc-actions')
@@ -234,13 +329,12 @@
     center.append(file, gallery, previewFields)
 
     const editor = make('section', 'stu-editor')
-    const tabs = make('div', 'stu-tabs')
-    tabs.setAttribute('role', 'group')
-    tabs.setAttribute('aria-label', 'Режим работы')
     const editorFields = fieldset()
     editorFields.className += ' stu-editor-fields'
-    editor.append(tabs, editorFields)
-    workspace.append(library, center, editor)
+    editor.append(editorFields)
+    const board = fieldset()
+    board.id = 'stu-choice-board'
+    workspace.append(library, center, board, editor)
     const bottom = make('div', 'stu-bottom')
     const status = make('div', 'stu-status')
     status.id = 'stu-status'
@@ -251,24 +345,31 @@
     dialog.append(top, workspace, bottom)
     dialog.addEventListener('cancel', event => { event.preventDefault(); closeDialog() })
     document.body.append(dialog)
-    ui = { dialog, pick, newFile, settings, close, libraryFields, documents, versions,
+    ui = { dialog, workspace, board, pick, close, libraryFields, documents, versions,
       file, gallery, previewFields, pageControls, back, count, next, compare, compareWrap, actions,
-      save, pdf, attach, forget, editor, tabs, editorFields, status, cancel }
-    updateBusy()
+      save, pdf, attach, forget, tabs, editorFields, status, cancel }
+    showSelection()
   }
 
-  async function open(incoming = []) {
+  async function open(incoming = [], conversation) {
     init()
-    if (!ui.dialog.open) ui.dialog.showModal()
     if (activeJob) return
+    const shortcut = !incoming.length && !conversation?.response && Object.hasOwn(modes, conversation?.mode)
+    if (shortcut) mode = conversation.mode
+    // Do not display or submit the previous session's document while the
+    // library is loading. Keep a search in progress tied to its source.
+    if (!ui.dialog.open || (!incoming.length && !conversation?.response)) {
+      report()
+      for (const chat of Object.values(conversations)) resetDocument(chat)
+      if (shortcut || !thread().pending) showSelection()
+    }
+    if (!ui.dialog.open) ui.dialog.showModal()
     const serial = ++openSerial
     try {
       const list = await dem.studio({ action: 'list' })
       if (serial !== openSerial) return
       if (!Array.isArray(list)) throw Error('Не удалось получить список документов')
-      // History contains descriptors, not live files. The registry is the only
-      // authority for available versions, including when a chat still refers
-      // to a version that the user has since removed.
+      // Chat history contains descriptors, so check the live registry before opening.
       items.clear()
       for (const item of [...list].sort((a, b) => a.created - b.created)) register(item)
     } catch (error) {
@@ -277,25 +378,58 @@
       return showSelection()
     }
     if (activeJob) { renderLibrary(); return }
-    const first = incoming.find(item => items.has(item.id))
-    const unavailable = incoming.some(item => !items.has(item.id))
-    if (first) {
+    for (const saved of Object.values(conversations)) {
+      if (saved.id && !items.has(saved.id) && !saved.pending) {
+        resetDocument(saved)
+      }
+      if (!items.has(saved.compareId)) saved.compareId = ''
+      addImageAttachments(saved, [])
+    }
+    const available = incoming.map(item => items.get(item.id)).filter(Boolean)
+    const unavailable = available.length !== incoming.length
+    if (conversation?.response && Object.hasOwn(modes, conversation.mode)) {
+      mode = conversation.mode
+      const chat = thread()
+      const source = incoming.find(item => item.kind === modes[mode].kind)
+      chat.pending = null
+      setDocument(source?.id || '')
+      if (mode === 'deck') {
+        chat.images.clear()
+        addImageAttachments(chat, available)
+      }
+      if (conversation.profile && conversation.model) chat.model = modelKey(conversation.profile, conversation.model)
+      if (conversation.prompt) chat.messages.push({ role: 'user', text: conversation.prompt })
+      await receiveResponse(conversation.response, {
+        action: 'compose', id: source?.id, prompt: conversation.prompt, fromChat: true,
+        targetName: items.get(source?.id)?.name || source?.name, images: [...chat.images],
+      })
+    } else if (available.length) {
+      const first = available[0]
       await selectDocument(first.id)
-    } else if (unavailable) {
-      selectedId = compareId = ''
-      mode = 'manual'
-      await showSelection()
-    } else if (selectedId && items.has(selectedId)) {
-      if (!items.has(compareId)) compareId = ''
-      await showSelection()
-    } else if (items.size && (mode !== 'manual' || !draft.some(slide => slide.title))) {
-      await selectDocument([...items.keys()].at(-1))
+      if (first.kind === 'pptx' && !thread().pending) {
+        addImageAttachments(thread(), available)
+        renderEditor()
+      }
     } else {
-      selectedId = compareId = ''
-      if (!['manual', 'settings', 'plan', 'generate'].includes(mode)) mode = 'manual'
+      if (unavailable) resetDocument(thread())
       await showSelection()
     }
     if (unavailable && serial === openSerial) report('Выбранный документ удалён из студии или недоступен. Откройте исходный файл заново.', true)
+  }
+  function addImageAttachments(chat, imported) {
+    for (const id of chat.images) {
+      if (!items.has(id)) {
+        chat.images.delete(id)
+        chat.context = []
+      }
+    }
+    for (const item of imported) {
+      if (chat.images.size >= maxAttachments) break
+      if (item.kind === 'image' && !chat.images.has(item.id)) {
+        chat.images.add(item.id)
+        chat.context = []
+      }
+    }
   }
   function closeDialog() {
     if (activeJob) return
@@ -304,33 +438,49 @@
     ui.dialog.close()
     if (previewInFlight) Promise.resolve(dem.studio({ action: 'cancel' })).catch(() => {})
   }
-  function selectDocument(id, keepSlide = false) {
-    if (!items.has(id)) return
-    captureDraft()
-    selectedId = id
-    if (!keepSlide) slideIndex = 0
-    slideIndex = Math.min(slideIndex, Math.max(0, (current().count || 1) - 1))
-    compareId = ''
-    mode = defaultMode(current())
+  function setDocument(id, keepSlide = false) {
+    const chat = thread()
+    if (id !== chat.id) chat.context = []
+    chat.id = id
+    chat.slide = keepSlide ? Math.min(chat.slide, Math.max(0, (current()?.count || 1) - 1)) : 0
+    chat.compareId = ''
+  }
+  async function selectDocument(id, keepSlide = false) {
+    const item = items.get(id)
+    if (!item) return
+    mode = modeOf(item)
+    if (thread().pending) {
+      await showSelection()
+      if (id !== thread().id) report('Завершите или отклоните текущее предложение поиска, чтобы открыть другой файл.', true)
+      return
+    }
+    setDocument(id, keepSlide)
     return showSelection()
   }
-  function newDocument() {
-    if (activeJob) return
-    captureDraft()
-    selectedId = ''
-    compareId = ''
-    mode = 'manual'
-    return showSelection()
+  function resetDocument(chat) {
+    if (chat.pending) return
+    chat.id = ''
+    chat.compareId = ''
+    chat.slide = 0
+    chat.messages = []
+    chat.context = []
+    chat.prompt = ''
+    chat.images.clear()
   }
   function switchMode(nextMode) {
-    if (activeJob) return
-    captureDraft()
+    if (activeJob || mode === nextMode) return
     mode = nextMode
-    renderEditor()
-    if (!current()) renderDraftPreview()
+    report()
+    return showSelection()
   }
   function showSelection() {
     preview = null
+    for (const tab of ui.tabs.children) {
+      const selected = tab.id === 'stu-tab-' + mode
+      tab.setAttribute('aria-selected', String(selected))
+      tab.tabIndex = selected ? 0 : -1
+    }
+    ui.workspace.setAttribute('aria-labelledby', 'stu-tab-' + mode)
     renderLibrary()
     renderFile()
     renderEditor()
@@ -339,6 +489,7 @@
   function renderLibrary() {
     const groups = new Map()
     for (const item of items.values()) {
+      if (item.kind !== modes[mode].kind) continue
       const root = rootOf(item)
       if (!groups.has(root)) groups.set(root, [])
       groups.get(root).push(item)
@@ -352,7 +503,7 @@
       entry.setAttribute('aria-pressed', String(!!chosen && rootOf(chosen) === root))
       ui.documents.append(entry)
     }
-    if (!groups.size) ui.documents.append(note('Откройте PNG, JPEG, WebP или PPTX.'))
+    if (!groups.size) ui.documents.append(note(mode === 'deck' ? 'Здесь будут ваши PPTX.' : 'Здесь будут ваши изображения.'))
     ui.versions.replaceChildren()
     if (!chosen) { ui.versions.append(note('Выберите документ.')); return }
     versionsFor(chosen).forEach((item, index) => {
@@ -365,8 +516,8 @@
   }
   function renderFile() {
     const item = current()
-    ui.file.replaceChildren(make('h3', '', item ? item.name : 'Новая презентация'),
-      make('small', '', item ? sizeLabel(item) : 'Ручное создание или составление по заданию'))
+    ui.file.replaceChildren(make('h3', '', item?.name || 'Предпросмотр'))
+    if (item) ui.file.append(make('small', '', sizeLabel(item)))
     ui.actions.hidden = !item
     ui.pdf.hidden = item?.kind !== 'pptx'
     ui.attach.hidden = !item || typeof window.demStudioAttach !== 'function'
@@ -376,29 +527,23 @@
       if (version.id !== item.id && version.kind === item.kind)
         ui.compare.append(option(version.id, (version.parentId ? `Версия ${index + 1}` : 'Исходная версия') + ` · ${version.name}`))
     }
-    ui.compare.value = compareId
-    ui.pageControls.hidden = item ? item.kind !== 'pptx' : mode !== 'manual'
+    ui.compare.value = thread().compareId
     updatePageControls()
   }
   function updatePageControls() {
-    const active = current()
-    const index = active ? slideIndex : draftIndex
-    const count = active ? preview?.count || active.count || 1 : draft.length
+    const item = current()
+    const index = thread().slide
+    const count = preview?.count || item?.count || 1
     ui.count.textContent = `Слайд ${index + 1} из ${count}`
     ui.back.disabled = index <= 0
     ui.next.disabled = index >= count - 1
-    ui.pageControls.hidden = active ? active.kind !== 'pptx' : mode !== 'manual'
+    ui.pageControls.hidden = item?.kind !== 'pptx'
   }
   function navigate(delta) {
-    if (activeJob) return
-    if (!current()) {
-      captureDraft()
-      draftIndex = Math.min(draft.length - 1, Math.max(0, draftIndex + delta))
-      renderEditor()
-      renderDraftPreview()
-      return
-    }
-    slideIndex = Math.max(0, Math.min((preview?.count || current().count || 1) - 1, slideIndex + delta))
+    const item = current()
+    if (activeJob || item?.kind !== 'pptx') return
+    const chat = thread()
+    chat.slide = Math.max(0, Math.min((preview?.count || item.count || 1) - 1, chat.slide + delta))
     return refreshPreview()
   }
   async function imageOrSlide(item, index) {
@@ -409,7 +554,8 @@
     } finally { previewInFlight = false }
     let content
     if (item.kind === 'image') {
-      if (!/^data:image\/(?:png|jpeg|webp);base64,[a-z0-9+/=]+$/i.test(result?.dataUrl || '')) throw Error('Неверные данные предпросмотра изображения')
+      if (!isImageData(result?.dataUrl)) throw Error('Неверные данные предпросмотра изображения')
+      if (result.credit) imageSources.set(item.id, result.credit)
       content = make('img', 'stu-preview-media')
       content.src = result.dataUrl
       content.alt = item.name
@@ -423,22 +569,33 @@
     }
     return { result, content }
   }
-  function previewCard(title, child) {
+  function previewCard(title, child, id) {
     const card = make('figure', 'stu-preview-card')
-    card.append(child, make('figcaption', '', title))
+    const caption = make('figcaption', '', title)
+    const source = imageSources.get(id)
+    if (source) {
+      const credit = make('span', 'stu-preview-source', 'Источник: ' + source)
+      if (id === thread().id) credit.id = 'stu-preview-source'
+      caption.append(credit)
+    }
+    card.append(child, caption)
     return card
   }
-  async function refreshPreview(keepEditor = false) {
+  async function refreshPreview() {
     const serial = ++previewSerial
-    keepEditor = keepEditor && !!preview
-    if (!keepEditor) preview = null
+    preview = null
     const item = current()
-    if (!item) { renderDraftPreview(); return }
+    if (!item) {
+      const empty = make('div', 'stu-empty')
+      empty.append(make('div', 'stu-preview-symbol ' + mode),
+        make('p', '', thread().pending?.id ? 'Исходный файл недоступен' : 'Здесь появится результат'))
+      ui.gallery.replaceChildren(empty)
+      return
+    }
     updatePageControls()
-    if (mode === 'slides' && !keepEditor) renderEditor()
     ui.gallery.replaceChildren(note('Загрузка предпросмотра…'))
-    const compare = items.get(compareId)
-    const index = slideIndex
+    const compare = items.get(thread().compareId)
+    const index = thread().slide
     // The main process serializes studio operations. Queue previews, coalesce
     // obsolete requests and never allow slow frames to replace a newer page.
     previewQueue = previewQueue.then(async () => {
@@ -451,14 +608,13 @@
           item.count = preview.count
           updatePageControls()
         }
-        ui.gallery.replaceChildren(previewCard(compare ? 'Текущая версия' : item.name, currentView.content))
-        if (mode === 'slides' && !keepEditor) renderEditor()
+        ui.gallery.replaceChildren(previewCard(compare ? 'Текущая версия' : item.name, currentView.content, item.id))
         if (compare) {
           try {
             const compareIndex = compare.kind === 'pptx' ? Math.min(index, Math.max(0, (compare.count || 1) - 1)) : 0
             const other = await imageOrSlide(compare, compareIndex)
             if (serial !== previewSerial) return
-            ui.gallery.append(previewCard(compare.kind === 'pptx' ? `Для сравнения · слайд ${compareIndex + 1}` : 'Для сравнения', other.content))
+            ui.gallery.append(previewCard(compare.kind === 'pptx' ? `Для сравнения · слайд ${compareIndex + 1}` : 'Для сравнения', other.content, compare.id))
           } catch (error) {
             if (serial === previewSerial) ui.gallery.append(note(error?.message || String(error)))
           }
@@ -474,28 +630,42 @@
 
   function updateBusy() {
     const busy = !!activeJob
-    for (const el of [ui.pick, ui.newFile, ui.settings, ui.close, ui.libraryFields, ui.previewFields, ui.editorFields]) el.disabled = busy
+    const pending = !!thread().pending
+    for (const el of [ui.close, ui.libraryFields, ui.previewFields, ui.editorFields, ui.board]) el.disabled = busy
     for (const el of ui.tabs.children) el.disabled = busy
+    for (const el of [...ui.documents.children, ...ui.versions.children]) {
+      if (el.id) el.disabled = busy || pending
+    }
+    ui.pick.disabled = busy || pending
+    ui.forget.disabled = busy || pending || targetInUse(thread().id)
+    ui.progress.textContent = activeJob?.progress || ''
+    ui.progress.hidden = !activeJob?.progress
     ui.cancel.hidden = !activeJob?.cancelable
     ui.cancel.disabled = !activeJob || activeJob.cancelRequested
   }
-  async function perform(message, work, apply, cancelable = false) {
+  async function perform(message, work, apply, cancelable = false, inDialog = false) {
     if (activeJob) return
-    const job = activeJob = { cancelable, cancelRequested: false, started: false }
+    const job = activeJob = { cancelable, cancelRequested: false, started: false, progress: inDialog ? message : '' }
     updateBusy()
-    report(message)
+    report(inDialog ? '' : message)
     try {
       await previewQueue
-      if (job.cancelRequested) { report('Остановлено'); return }
+      if (job.cancelRequested) { report('Остановлено'); return false }
       job.started = true
       const result = await work()
+      // A completed replacement has already rotated the draft token in main.
+      // A stop arriving during IPC delivery must not strand the other picks.
+      if (job.cancelRequested && !result?.replacement) { report('Остановлено'); return false }
       job.cancelable = false
+      job.progress = ''
       updateBusy()
       const completion = await apply(result)
       if (completion !== undefined) report(completion)
+      return true
     } catch (error) {
       if (job.cancelRequested) report('Остановлено')
       else reportError(error)
+      return false
     } finally {
       activeJob = null
       updateBusy()
@@ -515,40 +685,30 @@
   }
   async function acceptImports(results) {
     for (const item of results || []) register(item)
-    if (results?.length) await selectDocument(results[0].id)
-    return results?.length ? 'Файлы открыты' : ''
+    const first = results?.find(item => !conversations[modeOf(item)].pending)
+    if (first) {
+      await selectDocument(first.id)
+      if (mode === 'deck') addImageAttachments(thread(), results)
+      renderEditor()
+      return 'Файлы открыты'
+    }
+    return results?.length ? 'Файлы добавлены в библиотеку. Завершите поиск, чтобы открыть их.' : ''
   }
   function pickItems() {
+    if (thread().pending) return
     return perform('Выбор файла…', () => dem.studio({ action: 'pick' }), acceptImports)
   }
   function importFiles(files) {
     init()
     if (!ui.dialog.open) ui.dialog.showModal()
     if (activeJob) { report('Сначала завершите текущую операцию.', true); return }
+    if (thread().pending) { report('Завершите или отклоните текущее предложение поиска, чтобы открыть другой файл.', true); return }
     // Drop/paste uses the same queue and progress controls as native file pick.
     return perform('Импорт файлов…', () => dem.studio({ action: 'import', files }), acceptImports, true)
   }
-  function mutate(request, message = 'Обработка…', cancelable = true) {
-    const parent = request.id
-    return perform(message, () => dem.studio(request), async result => {
-      if (!register(result, parent)) throw Error('Студия не получила документ')
-      if (request.illustrate) {
-        const list = await dem.studio({ action: 'list' })
-        items.clear()
-        for (const item of [...list].sort((a, b) => a.created - b.created)) register(item)
-      }
-      const operation = request.action === 'edit' && request.operations[0]
-      if (operation?.op === 'move') slideIndex = operation.to
-      else if (operation?.op === 'duplicate') slideIndex = operation.to ?? operation.slide + 1
-      else if (operation?.op === 'add') slideIndex = current()?.count || slideIndex
-      await selectDocument(result.id, !!parent)
-      if (request.action === 'create') { draft = [{}]; draftIndex = 0 }
-      return 'Новая версия готова к просмотру и сохранению'
-    }, cancelable)
-  }
   function saveCurrent(format) {
     if (!current()) return
-    const request = { action: 'save', id: selectedId, ...(format ? { format } : {}) }
+    const request = { action: 'save', id: thread().id, ...(format ? { format } : {}) }
     return perform('Сохранение…', () => dem.studio(request), result => result ? 'Документ сохранён' : 'Сохранение отменено', true)
   }
   async function attachCurrent() {
@@ -559,410 +719,582 @@
     } catch (error) { reportError(error) }
   }
   function forgetCurrent() {
-    if (activeJob || !current()) return
+    if (activeJob || !current() || thread().pending || targetInUse(thread().id)) return
     if (!confirm('Удалить выбранную версию из студии? Исходный файл на диске пользователя сохранится.')) return
-    const id = selectedId, alternatives = versionsFor(current()).filter(item => item.id !== id)
+    const id = thread().id, alternatives = versionsFor(current()).filter(item => item.id !== id)
     return perform('Удаление…', () => dem.studio({ action: 'forget', id }), async result => {
       if (!result) return 'Версия не удалена'
       items.delete(id)
-      analysisResults.delete(id)
-      const next = alternatives.at(-1) || [...items.values()].at(-1)
+      imageSources.delete(id)
+      for (const chat of Object.values(conversations)) addImageAttachments(chat, [])
+      const next = alternatives.at(-1)
       if (next) await selectDocument(next.id)
-      else await newSelectionAfterForget()
+      else { resetDocument(thread()); await showSelection() }
       return 'Версия удалена из студии'
     })
   }
-  function newSelectionAfterForget() {
-    selectedId = compareId = ''
-    mode = 'manual'
-    return showSelection()
+
+  function modelKey(profile, model) {
+    return profile === 'alice-free' && model === 'alice-free' ? 'alice-free' : JSON.stringify([profile, model])
+  }
+
+  function modelPicker(chat) {
+    const model = select('stu-compose-model', [['alice-free', 'Алиса AI']], 'alice-free')
+    const catalog = new Map([['alice-free', { profile: 'alice-free', model: 'alice-free' }]])
+    for (const p of typeof profiles === 'undefined' ? [] : profiles) {
+      if (!p.id || p.signedOut || p.planDisabled) continue
+      const names = new Set([...(Array.isArray(p.models) ? p.models : []), p.model]
+        .filter(name => typeof name === 'string' && name.trim()))
+      if (!names.size) continue
+      const group = make('optgroup')
+      group.label = p.name || p.id
+      for (const name of names) {
+        const key = modelKey(p.id, name)
+        catalog.set(key, { profile: p.id, model: name })
+        group.append(option(key, p.labels?.[name] || name))
+      }
+      model.append(group)
+    }
+    model.value = catalog.has(chat.model) ? chat.model : 'alice-free'
+    model.onchange = () => { chat.model = model.value }
+    model.disabled = !!chat.pending
+    model.setAttribute('aria-label', 'Модель')
+    return { model, catalog }
+  }
+
+  function renderAttachments(chat) {
+    const images = [...items.values()].filter(item => item.kind === 'image')
+    const picker = make('details', 'stu-media-picker')
+    picker.id = 'stu-compose-images'
+    const title = make('summary')
+    const checkboxes = []
+    const refreshChoices = () => {
+      const count = images.filter(item => chat.images.has(item.id)).length
+      title.textContent = count ? `Иллюстрации · ${count}/${maxAttachments}` : 'Добавить иллюстрации'
+      for (const toggle of checkboxes)
+        toggle.disabled = !!chat.pending || (count >= maxAttachments && !toggle.checked)
+    }
+    picker.append(title)
+    if (!images.length) picker.append(note('Откройте изображения, чтобы выбрать их из библиотеки.'))
+    else {
+      const list = make('div', 'stu-media-list')
+      for (const [index, item] of images.entries()) {
+        const toggle = make('input')
+        toggle.id = 'stu-media-' + index
+        toggle.type = 'checkbox'
+        toggle.checked = chat.images.has(item.id)
+        checkboxes.push(toggle)
+        toggle.onchange = () => {
+          if (toggle.checked) chat.images.add(item.id)
+          else chat.images.delete(item.id)
+          chat.context = []
+          refreshChoices()
+        }
+        const row = make('label')
+        row.append(toggle, make('span', '', item.name))
+        list.append(row)
+      }
+      picker.append(list)
+    }
+    refreshChoices()
+    return picker
   }
 
   function renderEditor() {
+    const chat = thread()
+    const panel = make('div', 'stu-chat')
+    panel.setAttribute('aria-label', 'Диалог об изменениях')
+    const header = make('div', 'stu-chat-header')
+    const heading = make('div', 'stu-chat-heading')
+    const mark = make('span', 'stu-chat-mark', '✦')
+    mark.setAttribute('aria-hidden', 'true')
+    heading.append(mark, make('h3', '', 'Диалог с ИИ'))
+    const progress = make('small', 'stu-chat-progress')
+    progress.id = 'stu-progress'
+    progress.setAttribute('role', 'status')
+    heading.append(progress)
+    header.append(heading)
+    if (chat.pending) {
+      const { id, targetName } = chat.pending
+      const target = make('p', 'stu-search-target', id
+        ? 'Для файла «' + (targetName || 'Недоступный файл') + '»'
+        : mode === 'deck' ? 'Новая презентация' : 'Новое изображение')
+      target.id = 'stu-search-target'
+      target.title = target.textContent
+      header.append(target)
+    }
+    const log = make('div', 'stu-conversation')
+    log.id = 'stu-conversation'
+    log.setAttribute('role', 'log')
+    log.setAttribute('aria-label', 'Переписка')
+    log.tabIndex = 0
     const item = current()
-    const choices = !item ? [['manual', 'Вручную'], ['plan', 'По заданию'], ['generate', 'Изображение ИИ']]
-      : item.kind === 'image' ? [['image', 'Правка'], ['vision', 'Анализ'], ['generate', 'Редакт. ИИ'], ['plan', 'По заданию']]
-        : [['slides', 'Слайды'], ['plan', 'По заданию']]
-    ui.tabs.replaceChildren(...choices.map(([value, name]) => {
-      const tab = button('stu-tab-' + value, name, () => switchMode(value))
-      tab.setAttribute('aria-pressed', String(value === mode))
-      return tab
-    }))
-    draftControls = null
-    ui.editorFields.replaceChildren()
-    if (mode === 'image') renderImageEditor(item)
-    else if (mode === 'slides') renderSlidesEditor(item)
-    else if (mode === 'manual') renderManualEditor()
-    else if (mode === 'vision') renderVision(item)
-    else if (mode === 'generate') renderGenerate(item)
-    else if (mode === 'plan') renderPlan(item)
-    else if (mode === 'settings') renderSettings()
-    if (activeJob) updateBusy()
-  }
-
-  function numberValue(field, name, min, max, integer = true) {
-    const text = field.value.trim()
-    if (!text) return undefined
-    const n = Number(text)
-    if (!Number.isFinite(n) || n < min || n > max || (integer && !Number.isInteger(n))) throw Error(`Недопустимое значение «${name}»`)
-    return n
-  }
-  function runForm(fn) {
-    return () => { if (activeJob) return; try { return fn() } catch (error) { reportError(error) } }
-  }
-  function renderImageEditor(item) {
-    const width = input('stu-image-width', '', 'number', String(item.width))
-    const height = input('stu-image-height', '', 'number', String(item.height))
-    const rotate = select('stu-image-rotate', [['', 'Без поворота'], ['90', '90°'], ['180', '180°'], ['270', '270°']])
-    const flip = select('stu-image-flip', [['', 'Без отражения'], ['horizontal', 'Горизонтально'], ['vertical', 'Вертикально']])
-    const format = select('stu-image-format', [['', 'Как в оригинале'], ['png', 'PNG'], ['jpeg', 'JPEG'], ['webp', 'WebP']])
-    const quality = input('stu-image-quality', '', 'number', '0–100')
-    const x = input('stu-crop-x', '', 'number', '0')
-    const y = input('stu-crop-y', '', 'number', '0')
-    const w = input('stu-crop-width', '', 'number', String(item.width))
-    const h = input('stu-crop-height', '', 'number', String(item.height))
-    const apply = button('stu-transform', 'Применить и создать версию', runForm(() => {
-      const options = {}
-      const newWidth = numberValue(width, 'Ширина', 1, 16384)
-      const newHeight = numberValue(height, 'Высота', 1, 16384)
-      const compression = numberValue(quality, 'Качество', 0, 100)
-      if (newWidth !== undefined) options.width = newWidth
-      if (newHeight !== undefined) options.height = newHeight
-      if (rotate.value) options.rotate = Number(rotate.value)
-      if (flip.value) options.flip = flip.value
-      if (format.value) options.format = format.value
-      if (compression !== undefined) options.quality = compression / 100
-      if ([x, y, w, h].some(field => field.value.trim())) {
-        const left = numberValue(x, 'X', 0, item.width - 1) ?? 0
-        const top = numberValue(y, 'Y', 0, item.height - 1) ?? 0
-        const cropWidth = numberValue(w, 'Ширина обрезки', 1, item.width - left) ?? item.width - left
-        const cropHeight = numberValue(h, 'Высота обрезки', 1, item.height - top) ?? item.height - top
-        options.crop = { x: left, y: top, width: cropWidth, height: cropHeight }
-      }
-      if (!Object.keys(options).length) throw Error('Выберите хотя бы одну правку')
-      return mutate({ action: 'transform', id: item.id, options }, 'Обработка изображения…')
-    }), 'stu-primary stu-full')
-    ui.editorFields.append(note('Локальные правки выполняются без модели. При одном заданном размере пропорции сохраняются.'),
-      section('Размер, px', controls(label('Ширина', width), label('Высота', height))),
-      section('Ориентация', label('Поворот', rotate), label('Отражение', flip)),
-      section('Формат', label('Файл', format), label('Качество, % (JPEG/WebP)', quality)),
-      expandable('Обрезка, px', controls(label('X', x), label('Y', y)), controls(label('Ширина', w), label('Высота', h)),
-        note('Координаты от левого верхнего угла. Обрезка применяется первой.')), apply)
-  }
-
-  function editSlide(operations) {
-    return mutate({ action: 'edit', id: selectedId, operations }, 'Обновление презентации…')
-  }
-  function renderSlidesEditor(item) {
-    const total = item.count || 1
-    const texts = preview?.slide?.texts || []
-    const textIndex = select('stu-pptx-index', texts.map((text, index) => [String(index), `${index + 1}. ${String(text).slice(0, 90)}`]), '0')
-    const text = textarea('stu-pptx-text', texts[0] || '', '', 4)
-    textIndex.onchange = () => { text.value = texts[Number(textIndex.value)] || '' }
-    const replace = button('stu-pptx-replace', 'Заменить текст', runForm(() => editSlide([{ op: 'replace', slide: slideIndex, index: Number(textIndex.value), text: text.value }])), 'stu-primary stu-full')
-    const color = input('stu-style-color', '', 'text', 'RRGGBB')
-    const font = input('stu-style-font', '', 'number', 'pt')
-    const weight = select('stu-style-bold', [['', 'Без изменения'], ['true', 'Полужирный'], ['false', 'Обычный']])
-    const applyStyle = button('stu-pptx-style', 'Изменить оформление', runForm(() => {
-      const op = { op: 'style', slide: slideIndex, index: Number(textIndex.value) }
-      if (color.value.trim()) {
-        const hex = color.value.trim().replace(/^#/, '')
-        if (!/^[\da-f]{6}$/i.test(hex)) throw Error('Цвет должен содержать 6 шестнадцатеричных цифр')
-        op.color = hex
-      }
-      const size = numberValue(font, 'Размер шрифта', 1, 400, false)
-      if (size !== undefined) op.fontSize = size
-      if (weight.value) op.bold = weight.value === 'true'
-      if (Object.keys(op).length === 3) throw Error('Укажите параметры оформления')
-      return editSlide([op])
-    }), 'stu-border stu-full')
-    const moveTo = input('stu-slide-to', String(slideIndex + 1), 'number')
-    const move = button('stu-slide-move', 'Переместить', runForm(() => {
-      const target = numberValue(moveTo, 'Номер слайда', 1, total)
-      if (target === undefined || target === slideIndex + 1) throw Error('Укажите другой номер слайда')
-      return editSlide([{ op: 'move', slide: slideIndex, to: target - 1 }])
-    }), 'stu-border')
-    const duplicate = button('stu-slide-duplicate', 'Дублировать', () => editSlide([{ op: 'duplicate', slide: slideIndex }]), 'stu-border')
-    const remove = button('stu-slide-delete', 'Удалить', () => {
-      if (activeJob || !confirm(`Удалить слайд ${slideIndex + 1} в новой версии?`)) return
-      return editSlide([{ op: 'delete', slide: slideIndex }])
-    }, 'stu-danger')
-    remove.disabled = total <= 1
-    ui.editorFields.append(note('Каждая правка создаёт отдельную версию PPTX. Предпросмотр передаёт структуру слайда схематически.'),
-      section('Текст текущего слайда', ...(texts.length ? [label('Фрагмент', textIndex), label('Текст', text), replace,
-        expandable('Оформление фрагмента', controls(label('Цвет HEX', color), label('Размер, pt', font)), label('Начертание', weight), applyStyle)] : [note('Доступные текстовые фрагменты отсутствуют.')])) ,
-      section('Порядок слайдов', label('Переместить на позицию', moveTo), controls(move, duplicate, remove)),
-      renderSlideImageTools(), renderAddSlideTools())
-  }
-  function renderSlideImageTools() {
-    const image = select('stu-pptx-img', [['', 'Выберите изображение'], ...imageChoices()])
-    const x = input('stu-pptx-img-x', '', 'number', '10')
-    const y = input('stu-pptx-img-y', '', 'number', '25')
-    const w = input('stu-pptx-img-w', '', 'number', '40')
-    const h = input('stu-pptx-img-h', '', 'number', '50')
-    const add = button('stu-pptx-add-image', 'Вставить изображение', runForm(() => {
-      if (!image.value) throw Error('Выберите изображение из студии')
-      const op = { op: 'image', slide: slideIndex, image: image.value }
-      for (const [key, field] of [['x', x], ['y', y], ['w', w], ['h', h]]) {
-        const value = numberValue(field, key, key === 'x' || key === 'y' ? 0 : 1, 100, false)
-        if (value !== undefined) op[key] = value / 100
-      }
-      return editSlide([op])
-    }), 'stu-border stu-full')
-    const existing = (preview?.slide?.elements || []).filter(e => e.type === 'image' && Number.isInteger(e.imageIndex))
-    const replaceIndex = select('stu-pptx-img-index', existing.map(e => [String(e.imageIndex), `Изображение ${e.imageIndex + 1}`]), String(existing[0]?.imageIndex ?? ''))
-    const replace = button('stu-pptx-replace-image', 'Заменить изображение', runForm(() => {
-      if (!image.value || !replaceIndex.value) throw Error('Выберите исходное и новое изображение')
-      return editSlide([{ op: 'replaceImage', slide: slideIndex, index: Number(replaceIndex.value), image: image.value }])
-    }), 'stu-border stu-full')
-    return expandable('Изображения слайда', label('Изображение из студии', image),
-      imageChoices().length ? note('Положение и размер в % от слайда. Пустые поля используют стандартное размещение.') : note('Откройте или сгенерируйте изображение, чтобы добавить его на слайд.'),
-      controls(label('X, %', x), label('Y, %', y)), controls(label('Ширина, %', w), label('Высота, %', h)), add,
-      ...(existing.length ? [label('Заменяемый объект', replaceIndex), replace] : []))
-  }
-  function renderAddSlideTools() {
-    const form = slideForm({}, 'stu-add')
-    return expandable('Добавить слайд в конец', form.element, button('stu-slide-add', 'Добавить слайд', runForm(() =>
-      editSlide([{ op: 'add', slideData: readSlideForm(form, true) }])), 'stu-primary stu-full'))
-  }
-
-  function slideForm(value, prefix) {
-    const title = input(prefix + '-title', value.title || '', 'text', 'Заголовок слайда')
-    const body = textarea(prefix + '-body', value.body || '', 'Основной текст', 3)
-    const bullets = textarea(prefix + '-bullets', value.bullets || '', 'По одному пункту на строку', 3)
-    const image = select(prefix + '-image', [['', 'Без изображения'], ...imageChoices()], value.image || '')
-    const table = textarea(prefix + '-table', value.table || '', 'Название | Значение\nКатегория | 42', 3)
-    const chartType = select(prefix + '-chart-type', [['', 'Без диаграммы'], ['bar', 'Столбчатая'], ['line', 'Линейная'], ['pie', 'Круговая']], value.chartType || '')
-    const chartTitle = input(prefix + '-chart-title', value.chartTitle || '', 'text', 'Название диаграммы')
-    const chartLabels = textarea(prefix + '-chart-labels', value.chartLabels || '', 'Один показатель на строку', 2)
-    const chartValues = textarea(prefix + '-chart-values', value.chartValues || '', 'Одно число на строку', 2)
-    const notes = textarea(prefix + '-notes', value.notes || '', 'Заметки докладчика', 3)
-    const form = make('div', 'stu-slide-form')
-    const extras = expandable('Таблица, диаграмма и заметки', label('Таблица (столбцы разделять |)', table),
-      label('Диаграмма', chartType), label('Название', chartTitle), label('Категории', chartLabels), label('Значения', chartValues), label('Заметки', notes))
-    if (value.table || value.chartType || value.notes) extras.open = true
-    form.append(label('Заголовок', title), label('Текст', body), label('Список', bullets), label('Изображение', image), extras)
-    return { element: form, title, body, bullets, image, table, chartType, chartTitle, chartLabels, chartValues, notes }
-  }
-  function readFormFields(form) {
-    const { element, ...fields } = form
-    return Object.fromEntries(Object.entries(fields).map(([name, field]) => [name, field.value]))
-  }
-  const splitLines = text => String(text || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean)
-  function normalizeSlide(value, validate = false) {
-    const slide = { title: value.title?.trim() || '' }
-    if (validate && !slide.title) throw Error('Введите заголовок слайда')
-    if (value.body?.trim()) slide.body = value.body.trim()
-    if (value.bullets?.trim()) slide.bullets = splitLines(value.bullets)
-    if (value.image) slide.image = value.image
-    if (value.table?.trim()) slide.table = splitLines(value.table).map(row => row.split(/[|\t]/).map(cell => cell.trim()))
-    if (value.chartType) {
-      const labels = splitLines(value.chartLabels)
-      const values = splitLines(value.chartValues).map(n => Number(n.replace(',', '.')))
-      if (validate && (!labels.length || values.length !== labels.length || !values.every(Number.isFinite)))
-        throw Error('Для диаграммы нужны категории и соответствующие числовые значения')
-      if (labels.length && labels.length === values.length && values.every(Number.isFinite)) {
-        slide.chart = { type: value.chartType, labels, values }
-        if (value.chartTitle?.trim()) slide.chart.title = value.chartTitle.trim()
+    const introduction = mode === 'deck'
+      ? 'Опишите тему, аудиторию и число слайдов или скажите, что изменить в открытом PPTX.'
+      : 'Опишите нужное изображение или скажите, что изменить в открытом файле.'
+    if (!chat.messages.length) log.append(make('p', 'stu-intro', introduction))
+    let scrollAnchor
+    for (const message of chat.messages) {
+      const bubble = make('p', 'stu-bubble stu-' + message.role, message.text)
+      log.append(bubble)
+      if (message.role === 'assistant' || message.role === 'notice') scrollAnchor = bubble
+      if (message.sources?.length) {
+        const details = make('details', 'stu-response-sources')
+        details.open = false
+        const list = make('ul')
+        list.append(...message.sources.map(source => make('li', '', source)))
+        details.append(make('summary', '', 'Источники изображений'), list)
+        log.append(details)
       }
     }
-    if (value.notes?.trim()) slide.notes = value.notes.trim()
-    return slide
-  }
-  function readSlideForm(form, validate) { return normalizeSlide(readFormFields(form), validate) }
-  function captureDraft() {
-    if (draftControls) draft[draftIndex] = readFormFields(draftControls)
-  }
-  function renderManualEditor() {
-    const form = draftControls = slideForm(draft[draftIndex], 'stu-draft')
-    function updateDraft() { captureDraft(); renderDraftPreview() }
-    for (const [key, element] of Object.entries(form)) if (key !== 'element') {
-      element.oninput = updateDraft
-      element.onchange = updateDraft
+    const choosing = !!chat.pending?.groups
+    ui.board.setAttribute('data-mode', mode)
+    ui.board.setAttribute('aria-label', mode === 'deck' ? 'Варианты иллюстраций по слайдам' : 'Варианты изображений')
+    ui.workspace.setAttribute('data-choosing', String(choosing))
+    ui.board.hidden = !choosing
+    ui.board.replaceChildren()
+    const pending = chat.pending && renderPending(chat.pending)
+    if (pending && !choosing) log.append(pending)
+    const last = chat.messages.at(-1)
+    if (!chat.pending && last?.role === 'assistant' && last.shareable)
+      log.append(button('stu-send-analysis', 'Вставить текст в чат', () => sendText(last.text), 'stu-share'))
+    const composer = make('form', 'stu-composer')
+    const prompt = textarea('stu-compose-prompt', chat.prompt, item ? 'Что изменить?' : 'Опишите, что нужно создать…')
+    prompt.maxLength = maxPromptLength
+    prompt.setAttribute('aria-label', 'Задание для ИИ')
+    prompt.oninput = () => { chat.prompt = prompt.value }
+    prompt.disabled = !!chat.pending
+    const submit = () => {
+      if (activeJob || chat.pending) return
+      const selection = catalog.get(model.value)
+      if (!selection || !prompt.value.trim()) { prompt.focus(); return }
+      chat.model = model.value
+      return compose(prompt.value.trim(), selection)
     }
-    const theme = input('stu-draft-theme', draftTheme, 'color')
-    theme.oninput = () => { draftTheme = theme.value }
-    const add = button('stu-draft-add', 'Следующий слайд +', runForm(() => {
-      captureDraft()
-      normalizeSlide(draft[draftIndex], true)
-      draft.push({})
-      draftIndex = draft.length - 1
-      renderEditor()
-      renderDraftPreview()
-    }), 'stu-border stu-full')
-    const remove = button('stu-draft-remove', 'Удалить слайд', runForm(() => {
-      captureDraft()
-      if (draft.length <= 1) return
-      draft.splice(draftIndex, 1)
-      draftIndex = Math.min(draftIndex, draft.length - 1)
-      renderEditor()
-      renderDraftPreview()
-    }), 'stu-danger')
-    remove.disabled = draft.length <= 1
-    const create = button('stu-create', 'Создать PPTX', runForm(() => {
-      captureDraft()
-      draftTheme = theme.value
-      const slides = draft.map((value, index) => {
-        try { return normalizeSlide(value, true) }
-        catch (error) { throw Error(`Слайд ${index + 1}: ${error.message}`) }
+    const { model, catalog } = modelPicker(chat)
+    const send = button('stu-compose-send', 'Отправить', submit, 'stu-primary')
+    send.disabled = !!chat.pending
+    composer.addEventListener('submit', event => { event.preventDefault(); submit() })
+    prompt.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.shiftKey || event.repeat || event.isComposing) return
+      event.preventDefault()
+      submit()
+    })
+    if (item && !chat.pending) {
+      const source = make('div', 'stu-source', item.name)
+      source.setAttribute('aria-label', `Исходный файл: ${item.name}`)
+      composer.append(source)
+    }
+    composer.append(prompt)
+    if (mode === 'deck') composer.append(renderAttachments(chat))
+    const toolbar = make('div', 'stu-composer-toolbar')
+    toolbar.append(model, send)
+    composer.append(toolbar)
+    panel.append(header, log, choosing ? pending : composer)
+    ui.editorFields.replaceChildren(panel)
+    ui.progress = progress
+    log.scrollTop = chat.pending && !choosing ? Math.max(0, (scrollAnchor?.offsetTop || 0) - 8) : log.scrollHeight
+    updateBusy()
+  }
+
+  function sendText(text) {
+    if (activeJob) return
+    const composer = document.getElementById('prompt')
+    if (!composer) return
+    composer.value += (composer.value ? '\n\n' : '') + text
+    composer.dispatchEvent(new Event('input', { bubbles: true }))
+    closeDialog()
+    composer.focus()
+  }
+
+  function refinementControls(pending, index, refreshRow, more) {
+    const editor = make('div', 'stu-search-refinement')
+    editor.id = 'stu-search-refinement-' + index
+    editor.hidden = true
+    const field = make('input')
+    field.id = 'stu-search-phrase-' + index
+    field.type = 'text'
+    field.maxLength = maxSearchQueryLength
+    field.autocomplete = 'off'
+    field.setAttribute('aria-label', mode === 'deck' ? 'Уточнённая поисковая фраза для слайда ' + (index + 1) : 'Уточнённая поисковая фраза для изображения')
+    const error = make('p', 'stu-search-validation')
+    error.id = 'stu-search-error-' + index
+    error.setAttribute('role', 'status')
+    field.setAttribute('aria-describedby', error.id)
+    const clearError = () => { error.textContent = ''; field.removeAttribute('aria-invalid') }
+    field.oninput = clearError
+    function hide() {
+      more.disabled = refine.disabled
+      editor.hidden = true
+      refine.setAttribute('aria-expanded', 'false')
+    }
+    function closeEditor() {
+      if (activeJob) return
+      hide()
+      refine.focus()
+    }
+    const submitRefinement = async () => {
+      if (activeJob) return
+      const query = field.value.trim().replace(/ +/g, ' ')
+      if (!validSearchQuery(query)) {
+        error.textContent = 'Введите до 100 символов. Подойдут буквы, цифры, пробелы, дефисы и апострофы.'
+        field.setAttribute('aria-invalid', 'true')
+        field.focus()
+        return
+      }
+      clearError()
+      const ok = await refreshImageRow(pending, index, refreshRow, {query})
+      if (ok) refine.focus()
+      else if (pending === thread().pending) {
+        error.textContent = ui.status.textContent
+        field.focus()
+      }
+    }
+    const refine = button('stu-search-refine-' + index, 'Уточнить запрос', () => {
+      if (activeJob) return
+      if (!editor.hidden) return closeEditor()
+      field.value = pending.groups[index].query
+      clearError()
+      more.disabled = true
+      editor.hidden = false
+      refine.setAttribute('aria-expanded', 'true')
+      field.focus()
+    }, 'stu-border stu-search-more')
+    refine.disabled = more.disabled
+    refine.setAttribute('aria-label', 'Уточнить запрос. ' + (pending.groups[index].label || 'Иллюстрация ' + (index + 1)))
+    refine.setAttribute('aria-expanded', 'false')
+    refine.setAttribute('aria-controls', editor.id)
+    field.addEventListener('keydown', event => {
+      if (event.isComposing || event.repeat) return
+      if (event.key === 'Escape') { event.preventDefault(); closeEditor() }
+      if (event.key === 'Enter') { event.preventDefault(); return submitRefinement() }
+    })
+    editor.append(note('Поиск через «Яндекс Картинки»'), field, controls(
+      button('stu-search-submit-' + index, 'Найти ещё 3', submitRefinement, 'stu-primary'),
+      button('stu-search-cancel-' + index, 'Отмена', closeEditor, 'stu-border')), error)
+    return { refine, editor, hide }
+  }
+
+  function renderPending(pending) {
+    const block = make('div', 'stu-search-card')
+    const targetMissing = pending.id && !items.has(pending.id)
+    if (targetMissing) block.append(note('Исходный файл недоступен. Отклоните предложение или откройте файл заново.'))
+    if (pending.queries) {
+      block.append(make('h4', '', 'Запросы для поиска изображений'))
+      const queries = make('div', 'stu-search-queries')
+      const error = make('p', 'stu-search-validation')
+      error.id = 'stu-search-validation'
+      error.setAttribute('role', 'status')
+      const fields = pending.queries.map((query, index) => {
+        const field = make('input')
+        field.id = 'stu-search-query-' + index
+        field.type = 'text'
+        field.value = query
+        field.maxLength = maxSearchQueryLength
+        field.setAttribute('aria-label', 'Поисковая фраза ' + (index + 1))
+        field.oninput = () => {
+          pending.queries[index] = field.value
+          error.textContent = ''
+          field.removeAttribute('aria-invalid')
+        }
+        return field
       })
-      return mutate({ action: 'create', slides, theme: draftTheme.replace(/^#/, '') }, 'Создание презентации…')
-    }), 'stu-primary stu-full')
-    ui.editorFields.append(note('Составьте один или несколько слайдов и создайте презентацию локально.'),
-      form.element, add, remove, section('Оформление', label('Акцентный цвет', theme)), create)
-  }
-  function renderDraftPreview() {
-    if (selectedId) return
-    updatePageControls()
-    if (mode !== 'manual') {
-      ui.gallery.replaceChildren(make('div', 'stu-empty', mode === 'settings' ? 'Параметры студии' : 'Здесь появится результат'))
-      return
+      const search = () => {
+        const edited = fields.map(field => field.value.trim())
+        const invalid = edited.findIndex(query => !validSearchQuery(query))
+        if (invalid !== -1) {
+          const field = fields[invalid]
+          error.textContent = 'Введите до 100 символов. Подойдут буквы, цифры, пробелы, дефисы и апострофы.'
+          field.setAttribute('aria-invalid', 'true')
+          field.focus()
+          return
+        }
+        return continueSearch('search', edited)
+      }
+      queries.append(...fields)
+      const find = button('stu-search-confirm', pending.retry ? 'Повторить поиск' : 'Найти в Яндекс Картинках', search, 'stu-primary')
+      find.disabled = !!targetMissing
+      block.append(queries, error, controls(
+        find,
+        button('stu-search-decline', 'Отказаться', () => continueSearch('discard'), 'stu-border'),
+      ))
+    } else {
+      const deckChoices = mode === 'deck'
+      block.className += ' stu-search-actions'
+      const selectedPhoto = deckChoices ? null : make('img')
+      if (selectedPhoto) selectedPhoto.id = 'stu-selected-photo'
+      const selection = make('p', 'stu-search-selection')
+      selection.id = 'stu-search-selection'
+      selection.setAttribute('role', 'status')
+      const hint = note(deckChoices
+        ? 'Выберите по одному изображению в каждом ряду. Самое подходящее — слева.'
+        : 'Можно уточнить поиск или запросить ещё три варианта. Ваш выбор сохранится в каждом наборе.')
+      hint.id = 'stu-search-hint'
+      const downloadHint = note('После подтверждения DEM загрузит оригиналы с сайтов-источников. Превью не вставляется.')
+      downloadHint.id = 'stu-download-hint'
+      block.append(selection, hint, downloadHint)
+      const updateSelection = () => {
+        if (!deckChoices) {
+          const options = pending.groups[0].options
+          const position = options.findIndex(item => item.id === pending.selected[0])
+          selection.textContent = position < 0 ? 'Выберите изображение' : `Выбран вариант ${position + 1} из ${options.length}`
+          const photo = options[position]
+          selectedPhoto.hidden = !isImageData(photo?.preview)
+          if (selectedPhoto.hidden) selectedPhoto.removeAttribute('src')
+          else {
+            selectedPhoto.src = photo.preview
+            selectedPhoto.alt = photo.title || 'Выбранное изображение'
+          }
+          action.disabled = !!targetMissing || position < 0
+          return
+        }
+        const count = pending.groups.filter((group, index) =>
+          group.options.some(asset => asset.id === pending.selected[index])).length
+        selection.textContent = `Выбрано ${count} из ${pending.groups.length}`
+        action.disabled = !!targetMissing || count !== pending.groups.length
+      }
+      pending.groups.forEach((group, index) => {
+        const heading = make('h4', '', group.label || (deckChoices ? `Иллюстрация ${index + 1}` : 'Результаты поиска'))
+        heading.id = 'stu-search-group-' + index
+        const row = make('div', 'stu-search-row')
+        const name = make('div')
+        name.append(heading)
+        const phrase = note(group.query)
+        phrase.id = 'stu-search-query-label-' + index
+        name.append(phrase)
+        const navigation = make('span', 'stu-search-navigation')
+        navigation.id = 'stu-search-nav-' + index
+        const page = make('span')
+        page.id = 'stu-search-page-' + index
+        page.setAttribute('aria-live', 'polite')
+        const change = delta => refreshImageRow(pending, index, refreshRow,
+          delta === undefined ? {} : {page:pending.groups[index].page + delta})
+        const prev = button('stu-search-prev-' + index, 'Назад', () => change(-1), 'stu-border stu-search-more')
+        const next = button('stu-search-next-' + index, 'Вперёд', () => change(1), 'stu-border stu-search-more')
+        const more = button('stu-search-more-' + index, 'Ещё 3 варианта', () => change(), 'stu-border stu-search-more')
+        for (const control of [prev, next, more]) {
+          control.setAttribute('aria-controls', 'stu-search-options-' + index)
+          control.setAttribute('aria-label', control.textContent + '. ' + heading.textContent)
+        }
+        prev.title = 'Предыдущий набор без повторного поиска'
+        next.title = 'Следующий сохранённый набор'
+        more.disabled = !!targetMissing
+        const { refine, editor, hide } = refinementControls(pending, index, refreshRow, more)
+        const actions = make('span', 'stu-controls')
+        actions.append(more, refine)
+        function updateNavigation() {
+          const current = pending.groups[index]
+          navigation.hidden = !(current.pageCount > 1)
+          page.textContent = `${current.page + 1} из ${current.pageCount}`
+          prev.disabled = !!targetMissing || current.page === 0
+          next.disabled = !!targetMissing || current.page === current.pageCount - 1
+        }
+        function refreshRow() {
+          const current = pending.groups[index]
+          phrase.textContent = current.query
+          hide()
+          renderTiles()
+          updateNavigation()
+          updateSelection()
+        }
+        navigation.append(prev, page, next)
+        updateNavigation()
+        row.append(name, navigation, actions, editor)
+        ui.board.append(row)
+        if (selectedPhoto) ui.board.append(selectedPhoto)
+        const tiles = make('div', 'stu-search-options')
+        tiles.id = 'stu-search-options-' + index
+        tiles.setAttribute('role', 'group')
+        tiles.setAttribute('aria-labelledby', heading.id)
+        function renderTiles() {
+          const { options } = pending.groups[index]
+          tiles.replaceChildren()
+          const buttons = []
+          function choose(position) {
+            pending.selected[index] = options[position].id
+            buttons.forEach((b, i) => b.setAttribute('aria-pressed', String(i === position)))
+            updateSelection()
+          }
+          for (const [i, asset] of options.entries()) {
+            const tile = button(`stu-choice-${index}-${i}`, '', () => choose(i), 'stu-search-option')
+            buttons.push(tile)
+            tile.setAttribute('aria-pressed', String(pending.selected[index] === asset.id))
+            if (isImageData(asset.preview)) {
+              const img = make('img')
+              img.src = asset.preview
+              img.alt = ''
+              tile.append(img)
+            }
+            const title = asset.title || 'Изображение'
+            tile.append(make('span', '', `${i + 1} · ${title}`))
+            tile.title = title
+            tile.setAttribute('aria-label', `${heading.textContent}. Вариант ${i + 1}. ${title}`)
+            if (asset.credit || asset.source) {
+              const credit = make('small', '', [asset.credit, asset.source].filter(Boolean).join(' · '))
+              credit.title = credit.textContent
+              tile.append(credit)
+            }
+            tiles.append(tile)
+            if (deckChoices) {
+              const zoom = button(`stu-choice-zoom-${index}-${i}`, '', () =>
+                openChoicePreview(options, i, heading.textContent, choose, zoom), 'stu-choice-zoom')
+              zoom.title = 'Увеличить изображение'
+              zoom.setAttribute('aria-label', `Увеличить. ${heading.textContent}. Вариант ${i + 1}. ${title}`)
+              zoom.setAttribute('aria-haspopup', 'dialog')
+              // Overlay a separate action so zooming never toggles the selection.
+              tile.style.gridArea = zoom.style.gridArea = '1 / ' + (i + 1)
+              tiles.append(zoom)
+            }
+          }
+        }
+        renderTiles()
+        ui.board.append(tiles)
+      })
+      const action = button('stu-search-apply', mode === 'deck' ? 'Вставить в презентацию' : 'Использовать изображение',
+        () => continueSearch('apply'), 'stu-primary')
+      updateSelection()
+      block.append(controls(action, button('stu-search-decline', 'Отказаться', () => continueSearch('discard'), 'stu-border')))
     }
-    const slide = normalizeSlide(draft[draftIndex])
-    const stage = make('div', 'stu-draft-slide')
-    stage.append(make('strong', '', slide.title || 'Заголовок слайда'), make('p', '', slide.body || ''))
-    if (slide.bullets?.length) {
-      const list = make('ul')
-      list.append(...slide.bullets.map(text => make('li', '', text)))
-      stage.append(list)
-    }
-    if (slide.image) stage.append(make('small', 'stu-draft-media', `Изображение: ${items.get(slide.image)?.name || 'Из студии'}`))
-    if (slide.table?.length) stage.append(make('small', 'stu-draft-media', `Таблица · ${slide.table.length} строк`))
-    if (slide.chart) stage.append(make('small', 'stu-draft-media', `Диаграмма · ${slide.chart.title || slide.chart.labels.join(', ')}`))
-    const strip = make('div', 'stu-draft-strip')
-    for (const [index, raw] of draft.entries()) {
-      const b = button('stu-draft-page-' + index, `${index + 1}. ${raw.title || 'Новый слайд'}`, () => {
-        if (activeJob) return
-        captureDraft()
-        draftIndex = index
-        renderEditor()
-        renderDraftPreview()
-      }, 'stu-border')
-      b.setAttribute('aria-pressed', String(index === draftIndex))
-      strip.append(b)
-    }
-    ui.gallery.replaceChildren(stage, strip)
+    return block
   }
 
-  function remember(kind, profile, model, force = false) {
-    if (typeof state === 'undefined') return Promise.resolve()
-    const previous = state.studio?.[kind]
-    if (!force && previous?.profile === profile && previous?.model === model) return Promise.resolve()
-    state.studio = { ...state.studio, [kind]: { profile, model } }
-    return typeof persist === 'function' ? Promise.resolve(persist()) : Promise.resolve()
+  function validSearchQuery(query) {
+    return query.length <= maxSearchQueryLength && /^[\p{L}\p{M}\p{N} ’'-]+$/u.test(query) && /[\p{L}\p{N}]/u.test(query)
   }
-  function specialtyPicker(kind) {
-    const available = availableProfiles(kind)
-    const saved = state.studio?.[kind]
-    const preferred = available.find(p => p.id === saved?.profile) || available.find(p => p.id === state.server) || available[0]
-    const connection = select(`stu-${kind}-profile`, [['', 'Подключение не выбрано'], ...available.map(p => [p.id, p.name || p.id])], preferred?.id || '')
-    const model = input(`stu-${kind}-model`, preferred ? saved?.profile === preferred.id ? saved.model || '' : preferred.id === state.server ? state.model || '' : preferred.model || preferred.models?.[0] || '' : '', 'text', 'Точный ID модели')
-    const list = make('datalist')
-    list.id = `stu-${kind}-catalog`
-    model.setAttribute('list', list.id)
-    const refreshModels = () => {
-      const chosen = available.find(p => p.id === connection.value)
-      list.replaceChildren(...(chosen?.models || []).map(name => option(name, name)))
+
+  function promptWithContext(prompt, context) {
+    const start = 'Переписка:\n'
+    const end = '\n\nНовое сообщение:\n'
+    const budget = Math.min(6000, maxPromptLength - start.length - end.length - prompt.length)
+    return context && budget > 0 ? start + context.slice(-budget) + end + prompt : prompt
+  }
+
+  async function compose(prompt, selection) {
+    const chat = thread()
+    const id = chat.id
+    const images = mode === 'deck' ? [...chat.images].filter(id => items.get(id)?.kind === 'image') : []
+    const context = chat.context.slice(-6).map(message =>
+      `${message.role === 'user' ? 'Пользователь' : 'ИИ'}: ${message.text}`).join('\n')
+    const request = { action: 'compose', mode, ...selection,
+      prompt: promptWithContext(prompt, context),
+      ...(id ? { id } : {}), ...(images.length ? { images } : {}),
     }
-    refreshModels()
-    connection.onchange = () => {
-      const chosen = available.find(p => p.id === connection.value)
-      model.value = chosen ? chosen.model || chosen.models?.[0] || '' : ''
-      refreshModels()
-      remember(kind, connection.value, model.value.trim()).catch(reportError)
+    chat.prompt = ''
+    chat.messages.push({ role: 'user', text: prompt })
+    renderEditor()
+    const name = selection.profile === 'alice-free' ? 'Алиса AI' : 'Модель'
+    const status = mode === 'deck' ? ' готовит слайды…' : ' работает над изображением…'
+    const ok = await perform(name + status, () => dem.studio(request),
+      response => receiveResponse(response, { action: 'compose', id, prompt, images }), true, true)
+    if (!ok) {
+      chat.prompt = prompt
+      chat.messages.push({ role: 'notice', text: ui.status.textContent })
+      renderEditor()
     }
-    model.onchange = () => remember(kind, connection.value, model.value.trim()).catch(reportError)
-    function readSelection() {
-      const profile = connection.value, name = model.value.trim()
-      if (!profile || !name) throw Error('Выберите подключение и модель')
-      return { profile, model: name }
+  }
+
+  async function refreshImageRow(pending, index, renderRow, {page, query}) {
+    const chat = thread()
+    if (activeJob || chat.pending !== pending || (pending.id && !items.has(pending.id))) return
+    const previous = pending.groups[index]
+    const navigating = page !== undefined
+    // The first set may be partial. Later sets always contain three.
+    const minOptions = mode === 'image' && page === 0 ? 1 : 3
+    if (navigating && (!Number.isInteger(page) || page < 0 || page >= previous.pageCount || page === previous.page)) return
+    const request = navigating ? {action:'choicePage', token:pending.token, index, page} :
+      {action:'more', token:pending.token, index, ...(query === undefined ? {} : {query})}
+    const ok = await perform(navigating ? 'Открываю варианты…' : 'Ищу ещё три варианта…', () => dem.studio(request), response => {
+      const replacement = response?.replacement
+      const group = replacement?.group
+      if (!replacement?.token || replacement.index !== index || typeof group?.query !== 'string' || !validSearchQuery(group.query) ||
+          (!navigating && group.query !== (query ?? previous.query)) ||
+          !Number.isInteger(group.page) || !Number.isInteger(group.pageCount) || group.page < 0 || group.page >= group.pageCount ||
+          (navigating ? group.page !== page || group.pageCount !== previous.pageCount :
+            group.page !== previous.pageCount || group.pageCount !== previous.pageCount + 1) ||
+          !Array.isArray(group.options) || group.options.length < minOptions || group.options.length > 3 ||
+          new Set(group.options.map(option => option.id)).size !== group.options.length)
+        throw Error('Не удалось открыть набор изображений. Выбор сохранён.')
+      pending.token = replacement.token
+      pending.groups[index] = group
+      // A set's option IDs are stable. Keep only the selected ID for
+      // previous sets, not their data URLs or a copy of the old row.
+      const saved = pending.pageSelections[index]
+      saved[previous.page] = pending.selected[index]
+      pending.selected[index] = saved[group.page] ?? (mode === 'image' ? group.options[0].id : null)
+      renderRow()
+      return response.text
+    }, !navigating, true)
+    if (!ok && ui.status.textContent.includes('Предложение устарело')) {
+      chat.pending = null
+      chat.prompt ||= pending.prompt || ''
+      chat.messages.push({role:'notice', text:ui.status.textContent})
+      renderEditor()
     }
-    const save = button(`stu-${kind}-save-settings`, 'Сохранить выбор', runForm(() => {
-      const selection = readSelection()
-      return remember(kind, selection.profile, selection.model, true).then(() => report('Выбор сохранён'), reportError)
-    }), 'stu-border stu-full')
-    const element = make('div')
-    element.append(label('Подключение', connection), label('Модель (из списка или вручную)', model), list, save)
-    if (!available.length) element.append(note('Добавьте и настройте подходящий API в разделе «Подключения» DEM.'))
-    else if (kind === 'generate') element.append(note('Нужна модель с поддержкой OpenAI Images API. Можно ввести её ID вручную.'))
-    else element.append(note('Выберите модель с поддержкой изображений.'))
-    return { element, getSelection() {
-      const selection = readSelection()
-      remember(kind, selection.profile, selection.model).catch(reportError)
-      return selection
-    } }
+    return ok
   }
-  function renderSettings() {
-    ui.editorFields.append(section('Анализ и OCR', specialtyPicker('vision').element),
-      section('Генерация изображений', specialtyPicker('generate').element),
-      section('Создание и работа со слайдами по заданию', note('Используется текущая модель чата.')))
-  }
-  function renderVision(item) {
-    const picker = specialtyPicker('vision')
-    const prompt = textarea('stu-vision-prompt', '', 'Например, распознай текст или опиши изображение', 4)
-    const output = textarea('stu-vision-result', analysisResults.get(item.id) || '', '', 7)
-    output.readOnly = true
-    const send = button('stu-send-analysis', 'Вставить результат в чат', () => {
-      if (activeJob || !output.value) return
-      const composer = document.getElementById('prompt')
-      if (!composer) return
-      composer.value += (composer.value ? '\n\n' : '') + output.value
-      composer.dispatchEvent(new Event('input', { bubbles: true }))
-      closeDialog()
-      composer.focus()
-    }, 'stu-border stu-full')
-    send.disabled = !output.value
-    const run = button('stu-vision-run', 'Анализировать', runForm(() => {
-      if (!prompt.value.trim()) throw Error('Введите вопрос или команду для анализа')
-      const request = { action: 'vision', id: item.id, ...picker.getSelection(), prompt: prompt.value.trim() }
-      return perform('Анализ изображения…', () => dem.studio(request), result => {
-        analysisResults.set(item.id, String(result || ''))
-        output.value = analysisResults.get(item.id)
-        send.disabled = !output.value
-        return output.value ? 'Результат анализа готов' : 'Модель вернула пустой результат'
-      }, true)
-    }), 'stu-primary stu-full')
-    ui.editorFields.append(picker.element, label('Задание', prompt), run, label('Результат (текст)', output), send,
-      note('Передача изображения модели требует отдельного подтверждения в DEM. Вставленный результат останется в черновике чата.'))
-  }
-  function renderGenerate(item) {
-    const picker = specialtyPicker('generate')
-    const prompt = textarea('stu-generate-prompt', '', item ? 'Что изменить в текущем изображении?' : 'Опишите желаемое изображение', 6)
-    const run = button('stu-generate-run', item ? 'Создать изменённую версию' : 'Сгенерировать изображение', runForm(() => {
-      if (!prompt.value.trim()) throw Error('Введите описание изображения или правки')
-      return mutate({ action: 'generate', ...(item ? { id: item.id } : {}), ...picker.getSelection(), prompt: prompt.value.trim() }, 'Генерация изображения…', true)
-    }), 'stu-primary stu-full')
-    ui.editorFields.append(picker.element, label('Задание', prompt), run,
-      note('Модель получает задание и выбранное изображение при редактировании. Перед отправкой DEM запросит подтверждение.'))
-  }
-  function renderPlan(item) {
-    const model = state.model, connection = (typeof profiles === 'undefined' ? [] : profiles).find(p => p.id === state.server && !p.signedOut && !p.planDisabled)
-    const prompt = textarea('stu-plan-prompt', '', item?.kind === 'image' ? 'Например, уменьшить и повернуть' : item ? 'Опишите необходимые изменения слайдов' : 'Опишите тему, аудиторию и структуру презентации', 6)
-    const images = select('stu-plan-images', imageChoices())
-    images.multiple = true
-    images.size = 4
-    const generate = state.studio?.generate
-    const illustrate = input('stu-plan-illustrate', '', 'checkbox')
-    illustrate.checked = false
-    const illustrationChoice = make('label', 'stu-checkbox')
-    illustrationChoice.append(illustrate, make('span', '', 'Сгенерировать иллюстрации'))
-    const run = button('stu-plan-run', item ? 'Выполнить задание' : 'Создать презентацию', runForm(() => {
-      if (!connection || !model) throw Error('Выберите основное подключение и модель в чате DEM')
-      if (!prompt.value.trim()) throw Error('Введите задание')
-      const imageIds = item?.kind === 'image' ? [] : [...images.selectedOptions].map(x => x.value)
-      return mutate({ action: 'plan', ...(item ? { id: item.id } : {}), profile: state.server, model: state.model,
-        prompt: prompt.value.trim(), ...(imageIds.length ? { images: imageIds } : {}),
-        ...(item?.kind !== 'image' && generate?.profile && illustrate.checked ? { generate, illustrate: true } : {}) }, 'Выполнение задания…', true)
-    }), 'stu-primary stu-full')
-    run.disabled = !connection || !model
-    ui.editorFields.append(section('Основная модель чата', note(connection && model ? `${connection.name || connection.id} · ${model}` : 'Выберите модель в главном окне DEM.')),
-      label('Задание', prompt))
-    if (item?.kind !== 'image') {
-      if (imageChoices().length) ui.editorFields.append(label('Иллюстрации из студии (необязательно)', images), note('Для нескольких изображений удерживайте Ctrl или ⌘.'))
-      if (generate?.profile) ui.editorFields.append(illustrationChoice, note('До 4 новых изображений. Каждый запрос к модели генерации потребует отдельного подтверждения.'))
-      else ui.editorFields.append(note('Для автоматической генерации до 4 иллюстраций сохраните профиль и модель генерации в настройках студии.'))
+
+  async function continueSearch(action, queries) {
+    const chat = thread(), pending = chat.pending
+    if (activeJob || !pending) return
+    if (action !== 'discard' && pending.id && !items.has(pending.id)) return
+    const request = { action, token: pending.token }
+    if (action === 'apply') {
+      if (!pending.groups?.every((group, index) => group.options.some(asset => asset.id === pending.selected[index]))) return
+      request.ids = pending.selected
     }
-    ui.editorFields.append(run, note('Модель предлагает структуру или типизированные правки. DEM запросит отдельное подтверждение передачи данных.'))
+    if (action === 'search') {
+      pending.queries = queries
+      request.queries = queries
+    }
+    const status = { search: mode === 'deck' ? 'Ищу и сравниваю изображения…' : 'Ищу изображения…', discard: 'Отмена поиска…', apply: 'Загружаю оригиналы с сайтов-источников…' }
+    const credit = action === 'apply' && mode === 'image'
+      ? pending.groups[0].options.find(asset => asset.id === pending.selected[0]) : null
+    const ok = await perform(status[action], () => dem.studio(request),
+      response => receiveResponse(response, { ...pending, action, credit }), action !== 'discard', true)
+    if (!ok) {
+      // Electron IPC preserves the message but drops custom error properties.
+      if (action === 'discard' || ui.status.textContent.includes('Предложение устарело')) {
+        chat.pending = null
+        chat.prompt ||= pending.prompt || ''
+      }
+      chat.messages.push({ role: 'notice', text: ui.status.textContent })
+      renderEditor()
+    }
+  }
+
+  async function receiveResponse(response, { action, id, prompt, images = [], targetName = items.get(id)?.name, fromChat, credit }) {
+    if (!response || typeof response !== 'object') throw Error('Студия не получила ответ')
+    const chat = thread()
+    const text = typeof response.text === 'string' ? response.text.trim() : ''
+    const { offer, choices, item } = response
+    if (item && (modes[mode].kind !== item.kind || !register(item, id))) throw Error('Студия не получила документ нужного типа')
+    const shareable = !item && !offer && !choices && action === 'compose'
+    if (text) {
+      const [headline, ...sources] = item ? text.split(/\r?\n/).map(line => line.trim()).filter(Boolean) : [text]
+      chat.messages.push({ role: 'assistant', text: headline, shareable, sources })
+    }
+    chat.pending = null
+    const origin = { id, prompt, images, targetName }
+    if (offer?.token && Array.isArray(offer.queries))
+      chat.pending = { ...origin, token: offer.token, queries: offer.queries, retry: action === 'search' }
+    else if (choices?.token && Array.isArray(choices.groups) && choices.groups.length) {
+      if (choices.groups.some(group => !group.options.length))
+        chat.pending = { ...origin, token: choices.token, queries: choices.groups.map(group => group.query), retry: true }
+      else chat.pending = { ...origin, token: choices.token, groups: choices.groups.map(group => ({ page:0, pageCount:1, ...group })),
+        pageSelections: choices.groups.map(() => []),
+        selected: choices.groups.map(group => mode === 'deck' ? null : group.options[0].id) }
+    }
+    if (shareable && text && prompt) chat.context = [...chat.context.slice(-4), { role: 'user', text: prompt }, { role: 'assistant', text }]
+    else chat.context = []
+    if (action === 'discard') chat.prompt ||= prompt || ''
+    if (item) {
+      if (credit?.source || credit?.credit)
+        imageSources.set(item.id, [credit.credit, credit.source].filter(Boolean).join(' · '))
+      await selectDocument(item.id, !!id && id === chat.id)
+    }
+    else if (fromChat) await showSelection()
+    else renderEditor()
+    return item ? 'Результат готов к просмотру и сохранению' : ''
   }
 
   window.demStudio = { init, open, importFiles, drawSlide: drawStudioSlide }

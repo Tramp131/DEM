@@ -31,6 +31,7 @@ async function fixture(
   const windows = [],
     requests = [],
     searches = [],
+    visits = [],
     executed = [],
     reviews = []
   class Window extends EventEmitter {
@@ -87,10 +88,22 @@ async function fixture(
       setAppUserModelId() {},
     }),
     BrowserWindow: Window,
-    WebContentsView: class View {},
+    WebContentsView: class View {
+      setBounds() {}
+      webContents = Object.assign(new EventEmitter(), {
+        setWindowOpenHandler() {}, setFrameRate() {}, setAudioMuted() {}, close() {},
+        isDestroyed: () => false, isLoadingMainFrame: () => false, getTitle: () => 'Menu',
+        loadURL: async url => visits.push(url), getURL: () => visits.at(-1),
+      })
+    },
     ipcMain: ipc,
     Menu: { setApplicationMenu() {} },
-    session: { defaultSession: { setPermissionRequestHandler() {} } },
+    session: {
+      fromPartition: () => Object.assign(new EventEmitter(), {
+        webRequest:{onBeforeRequest() {}}, setPermissionRequestHandler() {}, setPermissionCheckHandler() {},
+        clearStorageData:async()=>{},
+      }),
+      defaultSession: { setPermissionRequestHandler() {} } },
     dialog: {
       showOpenDialog: async () => ({ filePaths: [path.join(dir, 'project')] }),
       showErrorBox: (_, msg) => {
@@ -142,6 +155,8 @@ async function fixture(
     if (id === './alice-window') return { askInBackground }
     if (id === './search-window') return {
       async searchYandex(_electron, url, signal) {
+        assert.equal(_electron.WebContentsView, electron.WebContentsView)
+        assert.equal(_electron.BrowserWindow, undefined)
         signal.throwIfAborted()
         searches.push(url)
         return {state:'ready', title:'Поиск', text:'Салон Весна на Лесной, 7', results:[]}
@@ -190,7 +205,7 @@ async function fixture(
       folder: '',
       ...extra,
     })
-  return { dir, requests, reviews, executed, send, invoke, opened, searches, win: windows[0], app: electron.app }
+  return { dir, requests, reviews, executed, send, invoke, opened, searches, visits, handlers, win: windows[0], app: electron.app }
 }
 
 test('DeepSeek gets the approved script result in one step, without project or hardware presets', async (t) => {
@@ -810,16 +825,18 @@ test('opening a website from chat only asks for the URL and never tries a script
   const visit = content => qa.send({ history:[{role:'user', content}] })
   const yes = await visit('Открой сайт https://example.org/menu')
   assert.equal(yes.done, true)
-  assert.deepEqual(qa.opened,['https://example.org/menu'])
+  assert.deepEqual(qa.opened,[])
+  assert.deepEqual(qa.visits,['https://example.org/menu'])
+  assert.match(yes.text,/фонов/i)
   assert.equal(qa.reviews[0].web,'open')
   const no = await visit('Открой веб-страницу заказа в ресторане «Моремания»')
   assert.match(no.error,/отмен/i)
   assert.match(qa.reviews[1].command,/yandex.ru/)
-  assert.equal(qa.opened.length,1)
+  assert.equal(qa.opened.length,0)
+  assert.equal(qa.visits.length,1)
   assert.deepEqual(qa.executed,[])
   assert.deepEqual(qa.requests,[])
-  assert.deepEqual(await qa.invoke('webControl',{action:'status'}),{state:'off'})
-  await assert.rejects(qa.invoke('webControl',{action:'click',targetId:'1'}))
+  assert.equal(qa.handlers.has('webControl'),false)
 })
 
 test('Yandex search gets actual public results without terminal, history, model tools or tab setup',async t=>{
@@ -839,7 +856,26 @@ test('Yandex search gets actual public results without terminal, history, model 
   assert.deepEqual(qa.executed,[])
   assert.deepEqual(qa.opened,[])
   assert.deepEqual(qa.reviews,[])
-  assert.equal((await qa.invoke('webControl',{action:'status'})).state,'off')
+  assert.deepEqual(qa.visits,[])
+})
+
+test('free Alice analyzes public search in the background without any other connection',async t=>{
+  const prompts=[]
+  const qa = await fixture(t,{askInBackground:async (electron, prompt) => {
+    assert.ok(electron.WebContentsView)
+    prompts.push(prompt)
+    return 'Весна на Лесной, 7.'
+  }})
+  const answer=await qa.send({id:'alice-free',model:'alice-free',webRequest:true,
+    history:[{role:'user',content:'SECRET old history'},{role:'user',content:'/search салон Весна'}]})
+  assert.equal(answer.done,true,answer.error)
+  assert.equal(qa.searches.length,1)
+  assert.match(answer.text,/Лесной/)
+  assert.equal(prompts.length,1)
+  assert.match(prompts[0],/Салон Весна/)
+  assert.doesNotMatch(prompts[0],/SECRET/)
+  assert.deepEqual(qa.opened,[])
+  assert.deepEqual(qa.requests,[])
 })
 
 test('accepted suggestion matches the data really delivered to the main model',async t=>{
@@ -991,8 +1027,8 @@ test('Background Alice preserves the different action handling for chat and advi
   }
   const search='Найди ближайший салон красоты'
   assert.deepEqual(await qa.invoke('coach',{mode:'window',direct:false,text:search}),{skip:true})
-  assert.deepEqual(await qa.invoke('coach',{mode:'window',direct:true,text:search}),{reply:'Ответ Алисы'})
-  assert.deepEqual(calls,[search])
+  await assert.rejects(qa.invoke('coach',{mode:'window',direct:true,text:search}),/поиск|браузер/i)
+  assert.deepEqual(calls,[])
   assert.deepEqual(qa.requests,[])
   assert.deepEqual(qa.opened,[])
 })

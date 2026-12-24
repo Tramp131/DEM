@@ -226,13 +226,13 @@ test('Failed connection save leaves current selection and free settings intact a
   assert.deepEqual(f.state.alice, free)
 })
 
-test('The model picker offers saved paid models with the free option disabled', async () => {
+test('The picker offers both free and paid Alice with request improvement disabled', async () => {
   const f = fixture([alice], off)
   f.run('chooseModel()')
   const modelList = f.get('#modelResults').innerHTML
   assert.match(modelList, /Алиса AI Pro/)
   assert.match(modelList, /Алиса AI Flash/)
-  assert.doesNotMatch(modelList, /Алиса AI · бесплатно/)
+  assert.match(modelList, /Алиса AI · бесплатно/)
   await f.modelRows().at(-1).onclick()
   assert.deepEqual(f.saved.at(-1), { server: 'alice', model: 'gpt://folder1/aliceai-llm', alice: off })
 })

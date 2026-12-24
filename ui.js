@@ -280,76 +280,31 @@ function memory() {
 function update() {
   const p = effectiveServer(),
     prefs = alicePrefs(),
-    directAlice = !p && prefs.mode === 'free',
     empty = !current(),
     roleLabel = 'DEM · ' + activeRole().name
   syncAliceQuick(prefs)
   document.body.classList.toggle('connected', !!p && verified === p.id)
   $('#model span').textContent = p
     ? modelName(p, effectiveModel(p))
-    : directAlice ? aliceWindowLabel : 'Выбрать модель'
+    : aliceWindowLabel
   $('#model').title = p ? p.name + ' · ' + p.url
-    : directAlice ? aliceWindowLabel + ' · ' + aliceWindowUrl : 'Подключить сервер'
+    : aliceWindowLabel + ' · ' + aliceWindowUrl
   $('#host').innerHTML = p
     ? esc(p.name) + '<small>' + esc(new URL(p.url).host) + '</small>'
-    : directAlice ? esc(aliceWindowLabel) + '<small>' + esc(aliceWindowUrl) + '</small>' : 'Подключить модель'
+    : esc(aliceWindowLabel) + '<small>' + esc(aliceWindowUrl) + '</small>'
   $('#sidebar-role').textContent = roleLabel
   $('#composer-role').textContent = roleLabel
   $('#agent').title = roleLabel + ' · Выбрать роль'
   $('#mode').classList.toggle('active', enabled)
   $('#welcome').hidden = !empty
   $('#export').disabled = empty
-  $('#subtitle').textContent = p
-    ? 'Выберите задачу или напишите свой запрос'
-    : directAlice ? 'Напишите вопрос для бесплатного чата Алисы' : 'Подключите Ollama или выберите облачную модель'
-  const cards = [
-    p
-      ? [
-          'code-xml',
-          'Написать код',
-          'Продумать реализацию',
-          () => {
-            if (selectRole('code')) prefill('Помоги реализовать ')
-          },
-        ]
-      : [
-          'plug-zap',
-          'Подключить Ollama',
-          'На этом ПК или в сети',
-          () => editServer(),
-        ],
-    ['folder-open', 'Открыть проект', 'Работа с файлами', chooseFolder],
-    p
-      ? [
-          'pen-line',
-          'Улучшить текст',
-          'Стиль и структура',
-          () => {
-            if (selectRole('editor')) prefill('Отредактируй текст:\n')
-          },
-        ]
-      : ['cloud', 'Облачные модели', 'Вход в браузере или ключ', settings],
-  ]
-  $('#cards').innerHTML = cards
-    .map(
-      ([k, t, d]) =>
-        '<button>' +
-        icon(k) +
-        '<strong>' +
-        t +
-        '</strong><small>' +
-        d +
-        '</small></button>',
-    )
-    .join('')
-  $$('#cards button').forEach((el, i) => (el.onclick = cards[i][3]))
   $('#hint').textContent = enabled
     ? 'Модель видит файлы проекта · Запись и команды по подтверждению'
     : p
       ? 'Отправка в ' +
         new URL(p.url).host +
         ' · Запуск и отправка вывода по подтверждению'
-      : 'История хранится на этом компьютере'
+      : 'Отправка в alice.yandex.ru · История хранится на этом компьютере'
   if (p?.auth === 'chatgpt') {
     const hint = $('#hint')
     if (!enabled)
@@ -462,13 +417,11 @@ function searchNotice() {
   try { web = webIntent(text) } catch { /* Invalid drafts are checked on send. */ }
   const p = effectiveServer()
   coachNotice(p, text, web)
-  notice.hidden = !web?.autoSearch || (!p && alicePrefs().mode === 'free')
+  notice.hidden = !web?.autoSearch
   if (notice.hidden) return
-  if (!p) {
-    notice.textContent = 'Для поиска в Яндексе сначала выберите модель в настройках.'
-    return
-  }
-  const recipient = [p.name, effectiveModel(p), new URL(p.url).host].filter(Boolean).join(' · ')
+  const recipient = p
+    ? [p.name, effectiveModel(p), new URL(p.url).host].filter(Boolean).join(' · ')
+    : 'бесплатный чат Алисы на ' + aliceWindowUrl
   notice.textContent = pending.length
     ? 'Уберите вложения перед поиском в Яндексе. Файлы не отправлены.'
     : 'Яндекс получит запрос, а ' + recipient + ' — запрос и выдачу. Без подтверждения.'
@@ -536,7 +489,7 @@ function importMedia(event) {
   const files = Array.from(transfer.files)
   if (event.type === 'paste' && !files.some(f => /^image\//.test(f.type) || /\.pptx$/i.test(f.name))) return
   event.preventDefault()
-  if (dialog.open || $('#webPanel').open || locked()) return
+  if (dialog.open || locked()) return
   const inStudio = $('#dem-studio-dialog')?.open
   if (files.length + (inStudio ? 0 : pending.length) > 8) return notify('Выберите до 8 файлов')
   let total = 0
@@ -811,7 +764,6 @@ async function prepareClose(id) {
 dem.onUpdate((d) => {
   if (d.prepareClose) return prepareClose(d.prepareClose)
   if (d.terminal) return terminalEvent(d.terminal)
-  if (d.web) browserPanel.reflect(d.web, d.pairWeb)
   if (!stream) return
   if (d.review) return review(d.review)
   if (d.alicePrompt) stream.m.alicePrompt = d.alicePrompt
@@ -861,10 +813,7 @@ function studioIntent(text, files) {
   const prompt = (task || (command ? '' : 'Опиши содержимое')) +
     attachments.map(f => '\n\nМатериал для слайдов\n' + f.text).join('')
   if (!prompt.trim()) throw Error('После команды добавьте задание')
-  const illustrate = mode === 'deck' && !photo &&
-    /(?:нарису|сгенерир|создай|добавь|с\s|generate|with\s).{0,55}(?:иллюстраци|картинк|изображени|illustrations?|pictures?|images?)|проиллюстриру/iu.test(task) &&
-    !/(?:без|не\s+(?:нужны|добавляй|генерируй|создавай|рисуй)|without|no)\s+(?:иллюстраци|картин|изображени|illustration|picture|image)/iu.test(task)
-  return { mode, prompt, illustrate, ids: files.filter(f => f.kind).map(f => f.id) }
+  return { mode, prompt, ids: files.filter(f => f.kind).map(f => f.id) }
 }
 function stopMessage() {
   if (stream) stream.cancelled = true
@@ -891,8 +840,6 @@ async function submitMessage(fromTerminal) {
     ? 'Проанализируй результат команды из терминала и объясни возможные ошибки.'
     : input.value.trim()
   if (!text && !pending.length) return
-  if (!fromTerminal && /(?:^|[^\w-])\d{5}\.[\w-]{43}(?![\w-])/u.test(text))
-    return notify('Код подключения вставляйте только в расширение DEM на нужной вкладке.')
   let intent, web
   try {
     if (!fromTerminal) {
@@ -904,10 +851,9 @@ async function submitMessage(fromTerminal) {
     }
   } catch (e) { return notify(e.message) }
   const coach = !fromTerminal && !intent && !enabled && !pending.length &&
-    (!web || (!p && web.autoSearch)) && coachRoute(p, alicePrefs())
+    !web && coachRoute(p, alicePrefs())
   const directAlice = !!coach?.direct
-  if (directAlice) web = null
-  if (!p && !directAlice && (!web || web.analyze)) return settings()
+  if (!p && !directAlice && !intent && !web) return settings()
   let c = current()
   if (
     !directAlice && !intent && !web && c && c.messages.some(m => !m.localOnly) &&
@@ -953,20 +899,15 @@ async function submitMessage(fromTerminal) {
     role: 'assistant',
     name: 'DEM',
     roleName: role.name,
-    model: directAlice ? aliceWindowLabel : web && !web.analyze ? 'Браузер' : modelName(p, model),
+    model: directAlice || (intent && !p) ? aliceWindowLabel : web && !web.analyze ? 'Браузер' : modelName(p, model),
     text: '',
     steps: [],
   }
   if (coach) m.localOnly = true
   if (directAlice) m.aliceWindow = true
   if (web) m.webTransient = m.localOnly = true
-  if (intent) {
-    m.localOnly = true
-    const specialist = intent.mode === 'image' ? state.studio?.generate :
-      intent.mode === 'vision' ? state.studio?.vision : null
-    if (specialist?.profile)
-      m.model = modelName(profiles.find(x => x.id === specialist.profile), specialist.model)
-  }
+  if (intent) m.localOnly = true
+  let proposal
   c.messages.push(m)
   if (!fromTerminal) {
     pending = []
@@ -984,11 +925,26 @@ async function submitMessage(fromTerminal) {
     await persist([c])
     if (stream.cancelled) throw Error('Остановлено')
     if (intent) {
-      const result = await dem.studio({
-        action: 'chat', ...intent, profile: p.id, model,
-        vision: state.studio?.vision, generate: state.studio?.generate,
-      })
+      const selection = p ? { profile:p.id, model } : { profile:'alice-free', model:'alice-free' }
+      const media = u.files.filter(f => f.kind)
+      const mode = intent.mode === 'transform' ? 'image' : intent.mode
+      const source = media.find(f => f.kind === (mode === 'deck' ? 'pptx' : 'image'))
+      if (media.filter(f => f.kind === 'pptx').length > 1 ||
+          (mode !== 'deck' && (media.length > 1 || media.some(f => f.kind !== 'image'))))
+        throw Error('Выберите один исходный файл. К презентации можно приложить несколько иллюстраций.')
+      if (intent.mode === 'transform' && !source) throw Error('Прикрепите изображение для правки.')
+      if (!p && mode === 'vision') throw Error('Для распознавания выберите подключённую модель, которая видит изображения.')
+      const request = mode === 'vision'
+        ? { action:'chat', ...intent, ...selection }
+        : { action:'compose', mode, prompt:intent.prompt, ...selection, id:source?.id,
+            images:mode === 'deck' ? media.filter(f => f.kind === 'image').map(f => f.id) : [] }
+      const result = await dem.studio(request)
       m.text = result.text
+      // Browser tokens and previews are transient. Never persist them in chat history.
+      if (result.offer && !stream.cancelled) {
+        proposal = { media, step:{ ...selection, mode, prompt:intent.prompt, response:result } }
+        m.text += ' Продолжите в Студии.'
+      }
       if (result.item) {
         m.artifact = result.item
         studioButton(m.artifact, el)
@@ -997,7 +953,7 @@ async function submitMessage(fromTerminal) {
     }
     if (web) {
       const result = await dem.chat({
-        id: p?.id, model, webRequest: true,
+        id: p?.id || 'alice-free', model: p ? model : 'alice-free', webRequest: true,
         history: [{ role: 'user', content: text }],
       })
       if (result.profiles) await syncProfiles(result.profiles)
@@ -1069,6 +1025,7 @@ async function submitMessage(fromTerminal) {
     update()
     if (enabled && !web) tree(folder, folderOffset)
     await persist([c])
+    if (proposal) await window.demStudio.open(proposal.media, proposal.step)
   }
 }
 const panel = $('#terminal'),
@@ -1204,6 +1161,23 @@ function setupTerminal() {
   }
 }
 
+function setupWelcome() {
+  for (const mode of ['deck', 'image']) {
+    click('#welcome-' + mode, () => {
+      if (!locked()) return window.demStudio.open([], { mode })
+    })
+  }
+  click('#welcome-files', () => attachFiles(() => dem.pick()))
+  click('#welcome-project', () => { if (!locked()) $('#project').hidden = false })
+  click('#welcome-terminal', () => { if (!locked()) terminalOpen(true, true) })
+  function prepare(role, prefix) {
+    if (!selectRole(role)) return
+    prefill(input.value.startsWith(prefix) ? input.value : prefix + input.value)
+  }
+  click('#welcome-code', () => prepare('code', 'Помоги реализовать '))
+  click('#welcome-text', () => prepare('editor', 'Отредактируй текст:\n'))
+}
+
 async function boot() {
   setupTerminal()
   terminalPath(await dem.terminalInfo())
@@ -1246,9 +1220,14 @@ async function boot() {
   click('#mode', toggleMode)
   click('#attach', () => attachFiles(() => dem.pick()))
   if (typeof dem.studio === 'function') window.demStudio.init()
-  browserPanel.init()
+  click('#welcome-search', () => {
+    if (locked()) return
+    const draft = input.value
+    prefill(/^\/search(?:\s|$)/i.test(draft) ? draft : '/search ' + draft)
+  })
+  setupWelcome()
   click('#studio', () => {
-    if (!locked()) return window.demStudio.open(pending.filter(f => f.kind))
+    if (!locked()) return window.demStudio.open()
   })
   document.addEventListener('dragover', e => {
     if (e.dataTransfer?.types.includes('Files')) e.preventDefault()
@@ -1287,7 +1266,7 @@ async function boot() {
     }
   }
   document.addEventListener('keydown', (e) => {
-    if (dialog.open || $('#webPanel').open || $('#dem-studio-dialog')?.open) return
+    if (dialog.open || $('#dem-studio-dialog')?.open) return
     if (e.key === 'Escape' && closeRolePicker(true)) {
       e.preventDefault()
       return

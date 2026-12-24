@@ -327,3 +327,130 @@ test('preserves ordinary passive native PowerPoint printer settings, rejects dis
     { bytes: Buffer.alloc(2 * 1024 * 1024) },
   ]) assert.throws(() => inspectPresentation(printerFixture(original, options), { mode: 'inspect' }))
 })
+
+function layoutPhoto(width, height) {
+  const { deflateSync, crc32 } = require('node:zlib')
+  const chunk = (type, bytes) => {
+    const result = Buffer.alloc(bytes.length + 12)
+    result.writeUInt32BE(bytes.length)
+    result.write(type, 4)
+    bytes.copy(result, 8)
+    result.writeUInt32BE(crc32(result.subarray(4, -4)), result.length - 4)
+    return result
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 6
+  const bytes = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'), chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.alloc((width * 4 + 1) * height))), chunk('IEND', Buffer.alloc(0)),
+  ])
+  return 'data:image/png;base64,' + bytes.toString('base64')
+}
+
+function slideBoxes(source) {
+  return [...source.matchAll(/<p:(sp|pic)>[\s\S]*?<\/p:\1>/g)].map(match => {
+    const x = Number(match[0].match(/<a:off x="(\d+)"/)[1])
+    const y = Number(match[0].match(/<a:off x="\d+" y="(\d+)"/)[1])
+    const w = Number(match[0].match(/<a:ext cx="(\d+)"/)[1])
+    const h = Number(match[0].match(/<a:ext cx="\d+" cy="(\d+)"/)[1])
+    return { x, y, w, h }
+  })
+}
+
+test('short illustrated landscape slides group editable copy beside a larger uncropped image', async () => {
+  for (const [width, height] of [[160, 90], [120, 80], [80, 120], [100, 100]]) {
+    const photo = layoutPhoto(width, height)
+    const title = 'Вулкан Этна'
+    const body = 'Этна — действующий вулкан на восточном побережье Сицилии.'
+    const credit = 'Photo: Test author / CC BY-SA 4.0'
+    const notes = 'Заметка автора'
+    const buffer = await createPresentation({ slides: [{ title, body, image: 'photo', credit, notes }] }, { photo })
+    const deck = inspectPresentation(buffer), elements = deck.slides[0].elements
+    const heading = elements.find(item => item.text === title)
+    const paragraph = elements.find(item => item.text === body)
+    const image = elements.find(item => item.type === 'image')
+    assert.deepEqual(deck.slides[0].texts, [title, body])
+    assert.ok(heading.x === paragraph.x && heading.w === paragraph.w, 'copy shares one column')
+    assert.ok(heading.y > 0.15 && paragraph.y > heading.y, 'copy is grouped near the image center')
+    assert.ok(heading.x + heading.w < image.x, 'copy stays clear of the image')
+    assert.ok(Math.abs((image.w * deck.width) / (image.h * deck.height) - width / height) < 0.001)
+    if (width > height) assert.ok(image.w > 0.51, 'landscape images get more than half the slide width')
+    else if (width === height) assert.ok(image.w > 0.46, 'square images use most of the available height')
+    else assert.ok(image.h > 0.76, 'portrait images get most of the slide height')
+    const parts = unzip(buffer), source = xml(parts, 'ppt/slides/slide1.xml')
+    assert.ok(source.includes(credit), 'image altText preserves attribution')
+    assert.doesNotMatch(source, /<a:srcRect[^>]+(?:l|r|t|b)="[1-9]/, 'image is contained, not cropped')
+    assert.ok(Object.keys(parts).some(name => /notesSlide\d+\.xml$/.test(name) && xml(parts, name).includes(notes)))
+    const boxes = slideBoxes(source).filter(box => box.y > 0)
+    assert.equal(boxes.length, 3, 'title, body and image remain separate native objects')
+    for (const box of boxes) {
+      assert.ok(box.x >= 0 && box.y >= 0 && box.w > 0 && box.h > 0)
+      assert.ok(box.x + box.w <= deck.width * 914400 + 2)
+      assert.ok(box.y + box.h <= deck.height * 914400 + 2)
+    }
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i], b = boxes[j]
+        const overlap = Math.min(a.x + a.w, b.x + b.w) > Math.max(a.x, b.x) &&
+          Math.min(a.y + a.h, b.y + b.h) > Math.max(a.y, b.y)
+        assert.equal(overlap, false, 'native objects do not overlap')
+      }
+    }
+    const edited = await editPresentation(buffer, [{ op: 'replace', slide: 0, index: 1, text: 'Новый абзац' }])
+    assert.deepEqual(inspectPresentation(edited).slides[0].texts, [title, 'Новый абзац'])
+    assert.ok(xml(unzip(edited), 'ppt/slides/slide1.xml').includes(credit))
+  }
+})
+
+test('the illustrated layout leaves long, multiline and multi-block slides on the existing grid', async () => {
+  const slides = [
+    { title: 'Длинный заголовок '.repeat(5), body: 'Короткий абзац', image: 'photo' },
+    { title: 'Заголовок', body: 'Первая строка\nВторая строка', image: 'photo' },
+    { title: 'Заголовок', body: 'Длинный текст '.repeat(40), image: 'photo' },
+    { title: 'Заголовок', body: 'Абзац', bullets: ['Тезис'], image: 'photo' },
+    { title: 'Заголовок', body: 'Абзац', table: [['Данные']], image: 'photo' },
+    { title: 'Заголовок', body: 'Абзац', chart: { type: 'bar', labels: ['A'], values: [1] }, image: 'photo' },
+  ]
+  const deck = inspectPresentation(await createPresentation({ slides }, images))
+  for (const slide of deck.slides) {
+    const heading = slide.elements.find(item => item.text === slide.title)
+    assert.ok(heading.y < 0.15 && heading.w > 0.85, 'existing full-width heading is preserved')
+    assert.ok(slide.elements.find(item => item.type === 'image'))
+  }
+})
+
+test('short-copy limits fit custom landscape sizes and portrait decks keep their existing layout', async () => {
+  const title = 'Этна: вулкан и побережье острова Сицилия'.padEnd(42, '.')
+  const body = 'Пейзаж вулкана и его окрестностей. '.repeat(5).trim()
+  assert.ok(title.length <= 42 && body.length <= 180)
+  for (const [width, height] of [[13.333333, 7.5], [10, 6], [10, 9], [9, 10]]) {
+    const pptx = new PptxGenJS()
+    pptx.defineLayout({ name: 'custom', width, height })
+    pptx.layout = 'custom'
+    pptx.addSlide().addText('Исходный слайд', { x: 1, y: 1, w: 4, h: 1 })
+    const original = await pptx.write({ outputType: 'nodebuffer' })
+    const result = await editPresentation(original, [{ op: 'add', slideData: { title, body, image: 'photo' } }], images)
+    const deck = inspectPresentation(result)
+    assert.deepEqual(deck.slides[1].texts, [title, body])
+    const heading = deck.slides[1].elements.find(item => item.text === title)
+    if (width < height) {
+      assert.ok(heading.w > 0.8 && heading.y < 0.15)
+      continue
+    }
+    const boxes = slideBoxes(xml(unzip(result), 'ppt/slides/slide2.xml')).filter(box => box.y > 0)
+    for (const box of boxes) {
+      assert.ok(box.x >= 0 && box.y > 0)
+      assert.ok(box.x + box.w <= width * 914400 + 2)
+      assert.ok(box.y + box.h <= height * 914400 + 2)
+    }
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i], b = boxes[j]
+        assert.ok(a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y)
+      }
+    }
+  }
+})

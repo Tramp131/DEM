@@ -337,6 +337,7 @@ header {
   margin-inline: auto;
 }
 #welcome {
+  container-type: inline-size;
   text-align: center;
   margin-block: auto;
   padding: 28px 0 43px;
@@ -357,52 +358,110 @@ h1 {
   letter-spacing: -1.3px;
   margin: 14px 0 4px;
 }
-#subtitle {
-  color: var(--muted);
-  margin: 0;
-  font-size: 15px;
+#cards,
+#capabilities {
+  display: grid;
+  max-width: 670px;
+  margin-inline: auto;
 }
 #cards {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
-  margin: 34px auto 0;
-  max-width: 675px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin-top: 26px;
 }
 #cards button {
-  background: #1b1c20;
-  border: 1px solid var(--line);
-  border-radius: 16px;
-  padding: 17px;
+  position: relative;
+  padding: 18px 20px;
   flex-direction: column;
   align-items: flex-start;
-  gap: 3px;
-  white-space: normal;
+  gap: 14px;
+  border: 1px solid color-mix(in srgb, currentColor 23%, var(--bg));
+  border-radius: 16px;
+  transition: background-color .16s, border-color .16s, transform .16s;
 }
-#cards button:hover {
-  border-color: #51525a;
-  background: #202126;
-  transform: translateY(-1px);
+#cards #welcome-deck {
+  color: var(--accent);
+  background: linear-gradient(120deg, #332521, #211e20);
 }
-#cards button:first-child {
-  background: linear-gradient(130deg, #302320, #201d1e);
-  border-color: #50362f;
+#cards #welcome-image {
+  color: #7edbc2;
+  background: linear-gradient(120deg, #1d302d, #1b2225);
 }
 #cards strong {
+  max-width: 15em;
+  font-size: 16px;
+  font-weight: 570;
+  line-height: 1.35;
+  text-wrap: balance;
   color: var(--text);
-  font-weight: 550;
 }
-#cards svg {
-  color: #a7adff;
-  margin-bottom: 11px;
-  width: 21px;
-  height: 21px;
+#cards button > svg {
+  width: 27px;
+  height: 27px;
 }
-#cards button:first-child svg {
+#cards span {
+  position: absolute;
+  top: 19px;
+  right: 19px;
+  opacity: .7;
+  transition: transform .16s;
+}
+#cards button:is(:hover, :focus-visible) {
+  border-color: currentColor;
+  transform: translateY(-2px);
+}
+#cards button:is(:hover, :focus-visible) span {
+  transform: translateX(3px);
+  opacity: 1;
+}
+#capabilities {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 18px;
+}
+#capabilities button {
+  justify-content: center;
+  flex-direction: column;
+  padding: 10px 0;
+  gap: 7px;
+  color: #b7b8c2;
+  font-size: 12px;
+}
+#capabilities svg {
+  width: 20px;
+  height: 20px;
+}
+#capabilities button:is(:hover, :focus-visible) {
+  background: var(--hover);
+  color: var(--text);
+}
+#capabilities button:is(:hover, :focus-visible) svg {
   color: var(--accent);
 }
-#cards button:last-child svg {
-  color: #76cdb5;
+@container (max-width: 510px) {
+  #cards {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    margin-top: 15px;
+  }
+  #cards button {
+    flex-direction: row;
+    align-items: center;
+    padding: 12px 40px 12px 15px;
+  }
+  #cards strong { font-size: 14px; }
+  #capabilities button { flex-direction: row; }
+  #capabilities {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    margin-top: 10px;
+  }
+}
+@media (max-height: 710px) {
+  #welcome { padding-block: 10px 14px; }
+  #welcome img { width: 45px; }
+  #welcome h1 { font-size: 28px; margin-block: 7px 0; }
+  #cards { margin-top: 15px; }
+  #capabilities { margin-top: 9px; }
 }
 #foot {
   padding: 10px 0 14px;
@@ -728,15 +787,6 @@ h2 {
   .width {
     width: calc(100% - 36px);
   }
-  #cards {
-    gap: 7px;
-  }
-  #cards button {
-    padding: 12px;
-  }
-  #cards small {
-    display: none;
-  }
 }
 
 #terminalToggle {
@@ -858,8 +908,7 @@ h2 {
   padding: 8px 0;
   background: none;
 }
-.withTerm #welcome img,
-.withTerm #cards small {
+.withTerm #welcome img {
   display: none;
 }
 .withTerm h1 {
@@ -870,14 +919,13 @@ h2 {
   margin-top: 16px;
 }
 .withTerm #cards button {
-  padding: 10px;
-  justify-content: center;
+  padding: 10px 14px;
+  flex-direction: row;
   align-items: center;
-  font-size: 13px;
 }
-.withTerm #cards svg {
-  margin: 0;
-}
+.withTerm #cards strong { font-size: 13px; }
+.withTerm #cards span { display: none; }
+.withTerm #capabilities { margin-top: 6px; }
 .withTerm #foot {
   padding: 5px 0 10px;
 }
@@ -1022,12 +1070,6 @@ h2 {
   background: var(--hover);
 }
 
-#webPanel {
-  width: min(540px, 92vw);
-  max-height: 88vh;
-  overflow: auto;
-  padding: 22px 24px;
-}
 #aliceNotice,
 #searchNotice {
   margin: 0 12px 8px;
@@ -1039,29 +1081,7 @@ h2 {
   line-height: 1.5;
   overflow-wrap: anywhere;
 }
-#webPanel p {
-  line-height: 1.55;
-  margin: 8px 0 14px;
-}
-#webPanel h3 {
-  margin: 18px 0 6px;
-  font-size: 15px;
-}
-#webState {
-  border-radius: 10px;
-  background: #101115;
-  color: var(--text);
-  padding: 12px;
-  overflow-wrap: anywhere;
-}
-#web.active, #webPanel.connected #webState {
-  color: #87dcba;
-  background: #78dbac13;
-}
-#webInstall, #webStop { border: 1px solid var(--line); }
-#webFeedback { color: var(--accent); overflow-wrap: anywhere; }
-#webFolder { margin-top: 9px; user-select: text; overflow-wrap: anywhere; }
-#web, #studio { flex-shrink: 0; font-size: 13px; }
+#studio { flex-shrink: 0; font-size: 13px; }
 
 .alice-prompt {
   margin: 8px 0;

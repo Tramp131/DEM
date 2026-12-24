@@ -89,7 +89,8 @@ function catalog(ids, provider) {
   if (!provider) return ids
   const spec = presets.find((x) => x.id === provider)
   const filtered = ids.filter(
-    (id) => filter(id) && (provider !== 'openai' || /^(gpt-|o[134])/.test(id)),
+    (id) => provider === 'openai' ? /^(?:gpt-image|dall-e)(?:-|$)/i.test(id) ||
+      (filter(id) && /^(gpt-|o[134])/.test(id)) : filter(id),
   )
   return filtered.sort(
     (a, b) =>

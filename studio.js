@@ -2,6 +2,7 @@
 const path = require('node:path')
 const { createLibrary, exportCopy, extension } = require('./artifacts')
 const { imageInfo, transformImage, describeImage, generateImage } = require('./images')
+const { createFlow } = require('./studio-flow')
 const { planMessages, parsePlan } = require('./studio-plan')
 const { officeTask } = require('./presentation-worker')
 const pptxMime = 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
@@ -23,7 +24,7 @@ async function askModel(p, messages, signal) {
 }
 function createStudio({
   dir, accounts, consent, pick, selectSave, confirmReplace, render, pdf,
-  askModel: ask = askModel,
+  askModel: ask = askModel, askAlice, searchImages,
 }) {
   const formats = {
     image: {
@@ -79,10 +80,10 @@ function createStudio({
       }
     }
   }
-  async function imageResult(data, source, signal) {
+  async function imageResult(data, source, signal, credit = source?.credit) {
     const { mime } = imageInfo(data)
     const base = source ? path.parse(source.item.name).name.replace(/-результат$/, '').slice(0, 100) : 'DEM'
-    return library.put(base + '-результат.' + mime.slice(6), data, source?.item.id, signal)
+    return library.put(base + '-результат.' + mime.slice(6), data, source?.item.id, signal, credit)
   }
   async function imageService(action, spec, file, prompt, signal) {
     if (file && file.item.kind !== 'image') throw Error('Выберите изображение')
@@ -95,7 +96,7 @@ function createStudio({
     }, signal, p => action === 'vision'
       ? describeImage(p, file.data, prompt, signal)
       : generateImage(p, prompt, file?.data, signal))
-    return action === 'vision' ? result : imageResult(result, file, signal)
+    return action === 'vision' || action === 'draw' ? result : imageResult(result, file, signal)
   }
   async function transform(file, options, signal) {
     if (file?.item.kind !== 'image') throw Error('Выберите изображение')
@@ -108,7 +109,7 @@ function createStudio({
     const changes = file ? payload.operations : payload.slides
     if (!Array.isArray(changes) || !changes.length || changes.length > 200 ||
         JSON.stringify(changes).length > 512000) throw Error('Проверьте размер и состав презентации')
-    const images = Object.create(null)
+    const images = Object.create(null), credits = new Map()
     let size = 0
     for (const change of changes) {
       signal.throwIfAborted()
@@ -119,12 +120,19 @@ function createStudio({
       const id = aliases ? aliases.get(key) : key
       if (!id) throw Error('Модель выбрала недоступное изображение')
       if (!Object.hasOwn(images, key)) {
-        const image = await selected(id, 'image')
+        // A generated or explicitly chosen web illustration stays in main-process
+        // memory until the whole file succeeds. Never store unselected candidates.
+        const image = Buffer.isBuffer(id) ? { data:id, item:imageInfo(id) } : await selected(id, 'image')
         // PowerPoint has inconsistent support for WebP. Embed a local PNG copy.
         const bytes = image.item.mime === 'image/webp'
           ? await transformImage(image.data, { format:'png' }, (fn, arg) => render(fn, arg, signal))
           : image.data
         images[key] = asUrl(bytes)
+        if (image.credit) credits.set(key, image.credit)
+      }
+      if (credits.has(key)) {
+        const field = change.op === 'add' ? change.slideData : change
+        field.credit = credits.get(key)
       }
       size += images[key].length
       if (size > 64 * 1024 * 1024) throw Error('Слишком много изображений. Уменьшите их размер.')
@@ -158,8 +166,7 @@ function createStudio({
       delete field.imagePrompt
     }
   }
-  async function plan(spec, file, photos, prompt, signal, allowAnswer) {
-    const kind = file ? file.item.kind === 'image' ? 'transform' : 'edit' : 'create'
+  async function inputs(kind, file, photos, prompt, signal) {
     const aliases = new Map()
     const images = photos.map((item, i) => {
       if (item.kind !== 'image') throw Error('Добавьте только иллюстрации')
@@ -173,17 +180,38 @@ function createStudio({
     } else if (kind === 'edit') {
       payload.slides = await officeTask({action:'outline',data:file.data},signal)
     }
-    const illustrate = spec.illustrate === true && kind !== 'transform'
-    if (illustrate && !spec.generate?.profile)
-      throw Error('Для иллюстраций выберите модель генерации в настройках студии или прикрепите готовые картинки')
-    const messages = planMessages(kind, payload, allowAnswer, illustrate)
-    const reply = await withModel(spec, {
-      purpose: 'Подготовка плана основной моделью',
+    const info = {
+      purpose: kind === 'create' || kind === 'edit' ? 'Подготовка презентации с иллюстрациями' :
+        kind === 'transform' ? 'План правки изображения' : 'Подготовка описания изображения',
       data: 'Задание' + (kind === 'edit' ? ' и тексты слайдов' : '') +
         (file ? ' (' + file.item.name + ')' : '') +
         (images.length || kind === 'transform' ? ', размеры изображений без самих картинок' : ''),
       prompt,
-    }, signal, p => ask(p, messages, signal))
+    }
+    return { kind, file, payload, aliases, info }
+  }
+  const runFlow = createFlow({
+    accounts, consent, askAlice, searchImages, selected, transform, makeDeck, imageResult,
+    draw: (spec, prompt, file, signal) => imageService('draw', spec, file, prompt, signal),
+    askConnected: (spec, messages, info, signal) =>
+      withModel(spec, info, signal, p => ask(p, messages, signal)),
+    async prepare({ id, mode, images = [], prompt }, signal) {
+      limitFiles(images)
+      if (mode === 'image' && images.length) throw Error('Выберите одно исходное изображение')
+      const file = id ? await selected(id, mode === 'deck' ? 'pptx' : 'image') : null
+      const kind = mode === 'deck' ? file ? 'edit' : 'create' : file ? 'transform' : 'image'
+      const photos = await Promise.all(images.map(library.describe))
+      return inputs(kind, file, photos, inputText(prompt), signal)
+    },
+  })
+  async function plan(spec, file, photos, prompt, signal, allowAnswer) {
+    const kind = file ? file.item.kind === 'image' ? 'transform' : 'edit' : 'create'
+    const { aliases, payload, info } = await inputs(kind, file, photos, prompt, signal)
+    const illustrate = spec.illustrate === true && kind !== 'transform'
+    if (illustrate && !spec.generate?.profile)
+      throw Error('Для иллюстраций выберите модель генерации в настройках студии или прикрепите готовые картинки')
+    const messages = planMessages(kind, payload, allowAnswer, illustrate)
+    const reply = await withModel(spec, info, signal, p => ask(p, messages, signal))
     signal.throwIfAborted()
     const result = parsePlan(reply, kind, allowAnswer)
     if (result.answer) return { text: result.answer }
@@ -227,6 +255,7 @@ function createStudio({
   }
   async function perform(args, signal) {
     const { action, id } = args
+    if (['compose','search','more','choicePage','apply','discard'].includes(action)) return runFlow(args, signal)
     if (action === 'pick') return importItems(await pick(), signal, true)
     if (action === 'import') return importItems(args.files, signal)
     if (action === 'forget') return library.forget(id)
@@ -270,7 +299,7 @@ function createStudio({
     if (action === 'transform') return transform(file, args.options, signal)
     if (action === 'edit') return makeDeck(file, args, null, signal)
     if (action === 'save') return save(file, args.format, signal)
-    if (action === 'preview') return file.item.kind === 'image' ? {dataUrl:asUrl(file.data)} :
+    if (action === 'preview') return file.item.kind === 'image' ? {dataUrl:asUrl(file.data), ...(file.credit ? {credit:file.credit} : {})} :
       officeTask({action:'preview',data:file.data,slide:args.slide ?? 0},signal)
     throw Error('Неизвестная операция студии')
   }

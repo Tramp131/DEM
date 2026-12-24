@@ -57,12 +57,14 @@ const browserPanel = (() => {
       return action('status')
     })
     click('#webInstall', () => action('install'))
-    click('#webSearch', () => {
+    function prepareSearch() {
       if (awaitingTab || $('#webSearch').disabled || locked()) return
       const draft = input.value
-      panel.close()
+      if (panel.open) panel.close()
       prefill(/^\/search(?:\s|$)/i.test(draft) ? draft : '/search ' + draft)
-    })
+    }
+    click('#webSearch', prepareSearch)
+    click('#welcome-search', prepareSearch)
     click('#webCopy', () => action('copy'))
     click('#webStop', () => action('stop'))
     click('#webClose', close)

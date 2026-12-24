@@ -1,109 +1,50 @@
 'use strict'
-const { createBridge } = require('./web-bridge')
-const { exportExtension } = require('./web-install')
+const { createBrowser } = require('./web-browser')
 const { runWeb } = require('./web-agent')
+const { containsSecret } = require('./alice-prompts')
 
-function createWebSession({ dir, accounts, ask, shell, clipboard, emit }) {
-  let code, starting, wait, active, connected = false, copied = false
-  function state() {
-    const current = bridge.status()
-    return current.state === 'connected'
-      ? { state:'connected', site:new URL(current.url).origin }
-      : { state:current.state }
-  }
-  function clearCode() {
-    if (!code) return
-    try {
-      if (copied && clipboard.readText() === code) clipboard.clear()
-    } catch { /* Do not retain a code if the OS clipboard is unavailable. */ }
-    copied = false
-    code = null
-  }
-  const bridge = createBridge({ onChange(status) {
-    if (connected && status.state === 'off')
-      active?.abort(Error('Вкладка отключена. Проверьте результат последнего действия в браузере.'))
-    connected = status.state === 'connected'
-    if (status.state !== 'waiting') clearCode()
-    if (wait && status.state !== 'waiting') wait(status.state === 'connected')
-    emit({ web:state() })
-  } })
-  async function start() {
-    if (starting) return starting
-    starting = bridge.start().then(value => {
-      if (bridge.status().state === 'waiting') code = value
-    }).finally(() => { starting = null })
-    return starting
-  }
-  async function connect(signal, fresh) {
-    if (fresh || bridge.status().state === 'off') await start()
-    signal.throwIfAborted()
-    if (bridge.status().state === 'connected') return
-    if (bridge.status().state !== 'waiting') throw Error('Подключение отменено')
-    await new Promise((resolve, reject) => {
-      const cancel = () => { bridge.stop(); finish(false) }
-      function finish(ok) {
-        if (wait !== finish) return
-        wait = null
-        signal.removeEventListener('abort', cancel)
-        if (ok) resolve()
-        else reject(Error('Вкладка не подключена. Получите новый код через «Браузер».'))
-      }
-      wait = finish
-      signal.addEventListener('abort', cancel, { once:true })
-      emit({ web:state(), pairWeb:true, status:'Подключите нужную вкладку через расширение DEM…' })
-    })
-  }
+const free = {id:'alice-free',type:'alice-free',name:'Алиса AI · бесплатно',
+  url:'https://alice.yandex.ru',models:['alice-free']}
+
+function createWebSession({ WebContentsView, session, accounts, ask, emit, search, askAlice }) {
+  const browser = createBrowser({ WebContentsView, session })
+  let active
   function stop() {
     active?.abort()
-    bridge.stop()
-    clearCode()
+    browser.stop()
   }
-  async function control({ action }) {
-    if (action === 'status') return state()
-    if (action === 'stop') { stop(); return state() }
-    if (action === 'install') {
-      const folder = await exportExtension(dir)
-      const error = await shell.openPath(folder)
-      if (error) throw Error('Не удалось показать папку расширения. Путь — ' + folder)
-      return { folder }
-    }
-    if (action === 'copy') {
-      if (active && !wait) throw Error('Сначала завершите задание браузера')
-      if (!code || bridge.status().state !== 'waiting') await start()
-      if (!code) throw Error('Повторите подключение')
-      clipboard.writeText(code)
-      copied = true
-      return state()
-    }
-    throw Error('Неизвестное действие браузера')
+  async function freeChat(_profile, messages, signal) {
+    const prompt = messages.map(m => m.content).join('\n\n')
+    if (containsSecret(prompt)) throw Error('В тексте есть возможные секретные данные. Передача Алисе отменена.')
+    signal.throwIfAborted()
+    return {content:await askAlice(prompt,signal)}
   }
   async function run(input, parentSignal) {
+    if (active) throw Error('Браузер занят')
+    const useFree = input.profile === free.id && input.model === free.id
+    if (useFree && containsSecret(input.text)) throw Error('Уберите возможные секретные данные перед отправкой.')
     active = new AbortController()
     const signal = AbortSignal.any([parentSignal, active.signal, AbortSignal.timeout(600000)])
-    const cancel = () => bridge.stop()
-    signal.addEventListener('abort', cancel, { once:true })
+    const browsing = !input.intent?.autoSearch
+    if (browsing) browser.setIdle(false)
+    const cancel = () => { if (browsing) browser.stop() }
+    signal.addEventListener('abort',cancel,{once:true})
     try {
-      return await runWeb({ accounts, ask, bridge, connect, progress:emit,
-        open: async url => {
-          // Switching tabs can revoke the previous binding before the OS
-          // resolves openExternal. Detach it first without aborting this job.
-          connected = false
-          bridge.stop()
-          try { await shell.openExternal(url) }
-          catch { throw Error('Не удалось открыть браузер по умолчанию') }
-        },
+      signal.throwIfAborted()
+      return await runWeb({
+        accounts:useFree ? {visible:()=>[free],active:async()=>free} : accounts,
+        modelChat:useFree ? freeChat : undefined, ask, browser, search, progress:emit,
       }, input, signal)
     } catch (e) {
-      if (signal.aborted) {
-        if (signal.reason?.name === 'Error') throw signal.reason
+      if (signal.aborted)
         throw Error(signal.reason?.name === 'TimeoutError' ? 'Истекло время работы с браузером' : 'Остановлено')
-      }
       throw e
     } finally {
-      signal.removeEventListener('abort', cancel)
+      signal.removeEventListener('abort',cancel)
+      if (browsing) browser.setIdle(true)
       active = null
     }
   }
-  return { run, control, stop }
+  return { run, stop }
 }
 module.exports = { createWebSession }

@@ -101,4 +101,4 @@ function adviceText(value) {
   return text
 }
 
-module.exports = { adviceText, browserPrompt, localUrl }
+module.exports = { adviceText, browserPrompt, localUrl, containsSecret }

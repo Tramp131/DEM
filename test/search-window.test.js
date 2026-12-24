@@ -11,18 +11,33 @@ function browser(pages = [ready]) {
   const scope = Object.assign(new EventEmitter(), {
     setPermissionRequestHandler(fn) { this.permissions = fn },
     setPermissionCheckHandler(fn) { this.check = fn },
+    setDevicePermissionHandler(fn) { this.device = fn },
     webRequest: { onBeforeRequest(fn) { this.guard = fn } },
     clearStorageData:async () => { scope.cleared = true },
   })
   const seen = { scope, events, scripts:[], progress:[], disposed:0, shown:0 }
-  class Window extends EventEmitter {
+  class View extends EventEmitter {
     constructor(opts) {
       super()
-      seen.window = this
+      seen.view = this
       seen.opts = opts
       this.webContents = Object.assign(new EventEmitter(), {
         setWindowOpenHandler(fn) { this.popup = fn },
         setAudioMuted() {},
+        setFrameRate(value) { seen.frameRate = value },
+        enableDeviceEmulation(config) {
+          seen.emulations ??= []
+          seen.emulations.push(config)
+          if (seen.emulationError) throw Error('emulation failed')
+        },
+        loadURL:async value => {
+          seen.url = value
+          this.webContents.emit('dom-ready')
+          events.emit('load')
+          if (seen.load) return seen.load()
+        },
+        isDestroyed:() => !!seen.disposed,
+        close:() => { seen.disposed++; this.webContents.emit('destroyed') },
         getURL:() => seen.url,
         isLoadingMainFrame:() => false,
         executeJavaScriptInIsolatedWorld:async (world, scripts) => {
@@ -33,15 +48,7 @@ function browser(pages = [ready]) {
         },
       })
     }
-    async loadURL(value) {
-      seen.url = value
-      events.emit('load')
-      if (seen.load) return seen.load()
-    }
-    isDestroyed() { return !!seen.disposed }
-    show() { seen.shown++; events.emit('show') }
-    focus() {}
-    destroy() { seen.disposed++; this.emit('closed') }
+    setBounds(bounds) { seen.bounds = bounds }
   }
   const session = { fromPartition(name, config) {
     seen.partition=name
@@ -50,11 +57,11 @@ function browser(pages = [ready]) {
     return scope
   } }
   seen.ctrl = new AbortController()
-  seen.run = (target=url) => searchYandex({ BrowserWindow:Window, session }, target, seen.ctrl.signal, ev=>seen.progress.push(ev))
+  seen.run = (target=url) => searchYandex({ WebContentsView:View, session }, target, seen.ctrl.signal, ev=>seen.progress.push(ev))
   return seen
 }
 
-test('a search uses only a sandboxed temporary window and waits for real delayed results', async () => {
+test('a search uses only a sandboxed unattached WebContentsView and waits for real delayed results', async () => {
   const f=browser([{state:'waiting'}, ready])
   assert.deepEqual(await f.run(),ready)
   const prefs=f.opts.webPreferences
@@ -62,12 +69,23 @@ test('a search uses only a sandboxed temporary window and waits for real delayed
   assert.equal(prefs.nodeIntegration,false)
   assert.equal(prefs.contextIsolation,true)
   assert.equal(prefs.sandbox,true)
+  assert.equal(prefs.offscreen,true)
+  assert.equal(prefs.disableDialogs,true)
+  assert.equal(f.frameRate,15)
+  assert.equal(f.scope.device(),false)
+  assert.deepEqual(f.emulations,[{
+    screenPosition:'desktop',screenSize:{width:1160,height:800},viewSize:{width:1160,height:800},
+    viewPosition:{x:0,y:0},deviceScaleFactor:1,scale:1,
+  }])
   assert.ok(!prefs.preload && !prefs.webviewTag)
+  assert.equal(f.opts.show,undefined)
+  assert.equal(f.opts.parent,undefined)
+  assert.deepEqual(f.bounds,{x:0,y:0,width:1160,height:800})
   assert.equal(f.scope.check(),false)
   let permission
   f.scope.permissions(null,'geolocation',ok=>{permission=ok})
   assert.equal(permission,false)
-  assert.equal(f.window.webContents.popup().action,'deny')
+  assert.equal(f.view.webContents.popup().action,'deny')
   assert.equal(f.shown,0)
   assert.equal(f.disposed,1)
   assert.ok(f.scope.cleared)
@@ -112,11 +130,12 @@ test('cancellation and query changes interrupt stabilization after the first sna
   assert.equal(changed.disposed,1)
 })
 
-test('captcha encountered during stabilization still requires the user', async () => {
+test('captcha encountered during stabilization stops without interactive instructions', async () => {
   const f=browser([ready,{state:'captcha'},ready])
-  assert.deepEqual(await f.run(),ready)
-  assert.equal(f.shown,1)
-  assert.match(JSON.stringify(f.progress),/провер|капч/i)
+  await assert.rejects(f.run(),/CAPTCHA|капч|провер/i)
+  assert.equal(f.disposed,1)
+  assert.equal(f.shown,0)
+  assert.doesNotMatch(JSON.stringify(f.progress),/пройти|окн|клик/i)
 })
 
 test('only a fixed Yandex search, not an arbitrary URL or a changed query, may reach extraction',async()=>{
@@ -124,14 +143,14 @@ test('only a fixed Yandex search, not an arbitrary URL or a changed query, may r
     'https://person@yandex.ru/search/?text=x','https://yandex.ru/mail/?text=x',url+'&text=other',url+'&next=elsewhere']) {
     const f=browser()
     await assert.rejects(f.run(unsafe))
-    assert.ok(!f.window)
+    assert.ok(!f.view)
   }
   const f=browser([s=>{s.url=url+'other';return ready}])
   await assert.rejects(f.run(),/адрес|страниц|запрос/i)
   assert.equal(f.disposed,1)
 })
 
-test('the isolated window blocks other main pages, insecure requests and unrelated resources',async()=>{
+test('the isolated view blocks other main pages, insecure requests and unrelated resources',async()=>{
   const f=browser()
   f.load=()=>{
     const check=(url,resourceType='mainFrame')=>{
@@ -149,16 +168,16 @@ test('the isolated window blocks other main pages, insecure requests and unrelat
   await f.run()
 })
 
-test('captcha requires the user and reading resumes only on the original search',async()=>{
-  const f=browser([s=>{s.url='https://yandex.ru/showcaptcha';return {state:'captcha'}},ready])
-  f.events.once('show',()=>{f.url=url})
-  assert.deepEqual(await f.run(),ready)
-  assert.equal(f.shown,1)
-  assert.match(JSON.stringify(f.progress),/провер|капч/i)
+test('a CAPTCHA redirect terminates without reading or showing the challenge',async()=>{
+  const f=browser()
+  f.load=()=>{f.url='https://yandex.ru/showcaptcha?key=example'}
+  await assert.rejects(f.run(),/CAPTCHA|капч|провер/i)
+  assert.equal(f.scripts.length,0)
+  assert.equal(f.shown,0)
   assert.equal(f.disposed,1)
 })
 
-test('cancellation interrupts a pending load and closes the window',async()=>{
+test('cancellation interrupts a pending load and closes the web contents',async()=>{
   const f=browser()
   f.load=()=>new Promise(()=>{})
   const opened=once(f.events,'load')
@@ -173,10 +192,7 @@ test('unavailable results do not turn into a model task',async()=>{
   const empty=browser([{state:'empty'}])
   await assert.rejects(empty.run(),/не наш|нет результат|ничего/i)
   assert.equal(empty.disposed,1)
-  const closed=browser([{state:'captcha'}])
-  closed.events.once('show',()=>closed.window.destroy())
-  await assert.rejects(closed.run(),/закры|останов/i)
-  assert.equal(closed.disposed,1)
+
 })
 test('a failed storage cleanup retires its partition and does not lose successful results',async()=>{
   const f=browser()
@@ -190,4 +206,67 @@ test('apostrophes in a real query survive URL canonicalization',async()=>{
   const f=browser()
   const address=new URL('https://yandex.ru/search/?text='+encodeURIComponent("O'Reilly книги")).href
   assert.deepEqual(await f.run(address),ready)
+})
+
+
+test('pending load times out and releases its Chromium contents',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const f=browser()
+  f.load=()=>new Promise(()=>{})
+  const opened=once(f.events,'load')
+  const result=f.run()
+  const rejected=assert.rejects(result,/вовремя|позже/)
+  await opened
+  t.mock.timers.tick(35000)
+  await rejected
+  assert.equal(f.disposed,1)
+  assert.ok(f.scope.cleared)
+})
+
+test('downloads, popups, authentication and unrelated navigation stay blocked',async()=>{
+  const f=browser([{state:'empty'}])
+  f.load=()=>{
+    const wc=f.view.webContents
+    assert.equal(wc.popup().action,'deny')
+    let prevented=0, credentials
+    const event={preventDefault(){prevented++}}
+    f.scope.emit('will-download',event)
+    wc.emit('will-navigate',event,'https://evil.test/')
+    wc.emit('login',event,{}, {}, (...args)=>{credentials=args})
+    assert.equal(prevented,3)
+    assert.deepEqual(credentials,[])
+  }
+  await assert.rejects(f.run(),/ничего/)
+  assert.equal(f.disposed,1)
+})
+
+test('renderer failure interrupts a pending load and cleans storage',async()=>{
+  const f=browser()
+  f.load=()=>new Promise(()=>{})
+  const opened=once(f.events,'load')
+  const result=f.run()
+  await opened
+  f.view.webContents.emit('render-process-gone')
+  await assert.rejects(result,/завершил/)
+  assert.equal(f.disposed,1)
+  assert.ok(f.scope.cleared)
+})
+
+
+test('device emulation is reapplied to a live renderer and ignored after disposal',async()=>{
+  const f=browser([{state:'empty'}])
+  f.load=()=>{f.view.webContents.emit('dom-ready')}
+  await assert.rejects(f.run(),/ничего/)
+  assert.equal(f.emulations.length,2)
+  f.view.webContents.emit('dom-ready')
+  assert.equal(f.emulations.length,2)
+})
+
+test('device emulation failure aborts before extraction and cleans the view',async()=>{
+  const f=browser()
+  f.emulationError=true
+  await assert.rejects(f.run(),/настроить|подготовить|поиск/i)
+  assert.equal(f.disposed,1)
+  assert.equal(f.scripts.length,0)
+  assert.ok(f.scope.cleared)
 })

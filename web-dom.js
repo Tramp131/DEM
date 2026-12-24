@@ -1,6 +1,6 @@
-// This function is serialized by chrome.scripting.executeScript. Keep every
+// This function is serialized into a Chromium isolated world. Keep every
 // dependency inside it; the isolated world's global retains only the last map.
-function demPage(command) {
+function demPage(command, background) {
   'use strict';
   const stateKey = Symbol.for('DEM.page.snapshot.v1');
   const fail = () => { throw new Error('Страница или элемент изменились. Получите новый снимок.'); };
@@ -12,7 +12,7 @@ function demPage(command) {
   let pageUrl;
   try { pageUrl = new URL(url); } catch { fail(); }
   if (!['http:', 'https:'].includes(pageUrl.protocol) || url.length > 2048 ||
-      pageUrl.username || pageUrl.password || !document.body || document.visibilityState === 'hidden') fail();
+      pageUrl.username || pageUrl.password || !document.body || (background !== true && document.visibilityState === 'hidden')) fail();
 
   const clean = value => String(value || '').replace(/\s+/gu, ' ').trim();
   const excluded = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'IFRAME', 'OBJECT', 'EMBED', 'INPUT', 'TEXTAREA', 'SELECT', 'OPTION']);
@@ -127,13 +127,16 @@ function demPage(command) {
   const unchanged = () => JSON.stringify(describe(element)) === target.description;
   if (!unchanged()) fail();
   element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-  if (String(location.href) !== snapshot.url || document.visibilityState === 'hidden' || !unchanged()) fail();
+  if (String(location.href) !== snapshot.url || (background !== true && document.visibilityState === 'hidden') || !unchanged()) fail();
   const rect = element.getBoundingClientRect();
   const left = Math.max(0, rect.left), right = Math.min(innerWidth, rect.right);
   const top = Math.max(0, rect.top), bottom = Math.min(innerHeight, rect.bottom);
   if (right <= left || bottom <= top) fail();
   const hit = document.elementFromPoint((left + right) / 2, (top + bottom) / 2);
   if (!hit || !element.contains(hit)) fail();
+  // The host follows the exact reviewed href in this guest, even for
+  // target=_blank. A page handler cannot substitute another destination.
+  if (background === true && element.tagName === 'A') return { href: describe(element).href };
   element.click();
   return { clicked: true };
 }

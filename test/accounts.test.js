@@ -727,3 +727,9 @@ test('an API key or key identifier cannot be stored as an Alice folder', () => {
     assert.throws(()=>accounts.store({...aliceDraft, key:fakeKey,folderId}), /каталог/i)
   assert.equal(writes.length,0)
 })
+
+test('OpenAI catalog keeps supported image models for Studio without enabling audio or embedding models',()=>{
+  const { catalog } = require('../accounts')
+  const ids = catalog(['gpt-image-1','gpt-4o','gpt-audio','text-embedding-3-small'],'openai')
+  assert.deepEqual(ids.sort(),['gpt-4o','gpt-image-1'])
+})

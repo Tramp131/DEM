@@ -119,7 +119,12 @@ function createLibrary(profile, formats, { maxStorage = 512 * 1024 * 1024 } = {}
     if (!records.has(id)) throw Error('Документ не найден в студии. Откройте его заново.')
     return records.get(id)
   }
-  function put(name, data, parentId, signal) {
+  // Source details are local metadata. Only explicit reads include them.
+  function validCredit(value) {
+    return typeof value === 'string' && value.length > 0 && value.length <= 4000 &&
+      Buffer.byteLength(value) <= 5200 && !/[\p{Cc}]/u.test(value)
+  }
+  function put(name, data, parentId, signal, credit) {
     return serial(async () => {
       if (typeof name !== 'string' || name.length > 255) throw Error('Проверьте имя файла')
       name = safeName(name)
@@ -136,6 +141,7 @@ function createLibrary(profile, formats, { maxStorage = 512 * 1024 * 1024 } = {}
       const id = randomUUID()
       const info = { id, kind, name, size: data.length, created: Date.now(),
         ...details, digest: hash(data), ...(parentId ? { parentId } : {}) }
+      if (kind === 'image' && validCredit(credit)) info.credit = credit
       const temp = await io.mkdtemp(path.join(root, '.import-'))
       try {
         await writeNew(path.join(temp, 'content'), data)
@@ -166,7 +172,7 @@ function createLibrary(profile, formats, { maxStorage = 512 * 1024 * 1024 } = {}
       const data = await readLocal(path.join(dir, 'content'), info.size)
       if (data.length !== info.size || hash(data) !== info.digest)
         throw Error('Локальная копия изменилась. Откройте оригинал заново.')
-      return { item: describe(info), data }
+      return { item: describe(info), data, ...(validCredit(info.credit) ? {credit:info.credit} : {}) }
     }),
     forget: id => serial(async () => {
       record(id)

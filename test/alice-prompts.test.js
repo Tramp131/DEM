@@ -5,8 +5,10 @@ const assert = require('node:assert/strict')
 const prompts = require('../alice-prompts')
 const { browserPrompt, adviceText, localUrl } = prompts
 
-test('only the browser prompt, advice validator and local URL check are public', () => {
-  assert.deepEqual(Object.keys(prompts).sort(), ['adviceText', 'browserPrompt', 'localUrl'])
+test('Studio shares the same secret check as Alice chat and does not expose credentials', () => {
+  assert.deepEqual(Object.keys(prompts).sort(), ['adviceText', 'browserPrompt', 'containsSecret', 'localUrl'])
+  assert.equal(prompts.containsSecret('password=1234'), true)
+  assert.equal(prompts.containsSecret('Озеро Байкал'), false)
 })
 
 test('background Alice receives only the current question by default', () => {
