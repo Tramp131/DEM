@@ -23,6 +23,7 @@ const { createWebSession } = require('./web-session')
 const { createStudio, supportsMedia } = require('./studio')
 const { createImageSearch } = require('./studio-search')
 const { createRenderer } = require('./studio-render')
+const { createLocalEditor, assetsFor } = require('./studio-flux')
 const api = require('./provider'),
   ws = require('./workspace')
 app.setName('DEM')
@@ -167,8 +168,25 @@ handle('browser', accounts.browser)
 handle('copy', (s) => clipboard.writeText(s))
 const mediaFilter = { name: 'Изображения и презентации', extensions: ['png', 'jpg', 'jpeg', 'webp', 'pptx'] }
 function startStudio(dir) {
+  const renderer = createRenderer(BrowserWindow)
+  const localEditor = createLocalEditor({
+    dir: path.join(dir,'models','flux2-klein-4b'), render: renderer.render,
+    progress: text => {
+      if (win && !win.isDestroyed()) win.webContents.send('local-photo-progress', text)
+    },
+    confirm: async bytes => (await dialog.showMessageBox(win, {
+      type: 'question', message: 'Установить локальный редактор FLUX.2 klein 4B?',
+      detail: [
+        'DEM скачает недостающие файлы модели с Hugging Face и движок stable-diffusion.cpp с GitHub (до ' +
+          Math.ceil(bytes / 1000000).toLocaleString('ru-RU') + ' МБ). Для полной установки нужно около 6 ГБ свободного места.',
+        'DEM проверит контрольные суммы и запустит движок на этом устройстве. Фото и задание останутся на компьютере.',
+        'Модель бесплатна. После установки подключение к интернету для правок не требуется.',
+      ].join('\n\n'),
+      buttons: ['Отмена', 'Скачать и запустить'], defaultId: 0, cancelId: 0, noLink: true,
+    })).response === 1,
+  })
   return createStudio({
-    dir, accounts, ...createRenderer(BrowserWindow),
+    dir, accounts, ...renderer, localEditor,
     askAlice: (text, signal) => askInBackground({ WebContentsView, session }, text, signal),
     searchImages: createImageSearch({ WebContentsView, session }),
     pick: async () => (await dialog.showOpenDialog(win, {
@@ -709,6 +727,7 @@ else {
         icon: path.join(__dirname, 'icon.png'),
         webPreferences: {
           preload: path.join(__dirname, 'preload.js'),
+          additionalArguments: assetsFor() ? ['--dem-local-photo'] : [],
           sandbox: true,
           contextIsolation: true,
           nodeIntegration: false,

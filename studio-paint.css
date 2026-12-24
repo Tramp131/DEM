@@ -1,0 +1,120 @@
+#stu-paint-dialog {
+  width: min(1120px, 96vw);
+  height: min(840px, 94vh);
+  max-width: none;
+  max-height: none;
+  border-radius: 16px;
+  color: var(--text);
+  background: var(--surface);
+  overflow: auto;
+}
+#stu-paint-dialog[open] {
+  display: grid;
+  grid-template-rows: auto minmax(160px, 1fr) auto auto auto;
+  grid-template-columns: minmax(0, 1fr);
+}
+#stu-paint-title {
+  padding: 12px 16px;
+  max-height: 5em;
+  overflow: auto;
+}
+#stu-paint-stage {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  background: var(--bg);
+}
+#stu-paint-canvas {
+  max-width: 100%;
+  max-height: 100%;
+  cursor: crosshair;
+}
+#stu-paint-controls,
+#stu-paint-footer,
+#stu-paint-controls label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+#stu-paint-controls,
+#stu-paint-footer {
+  flex-wrap: wrap;
+  padding: 12px 16px;
+}
+#stu-paint-dialog button {
+  justify-content: center;
+  flex-shrink: 1;
+  background: #292a31;
+  border: 1px solid #404148;
+  line-height: 1.35;
+}
+#stu-paint-dialog button:hover:enabled {
+  background: #36373f;
+}
+#stu-paint-dialog button[aria-pressed='true'],
+#stu-paint-dialog #stu-paint-apply {
+  color: #271a16;
+  border-color: var(--accent);
+  background: var(--accent);
+  font-weight: 600;
+}
+#stu-paint-dialog button[aria-pressed='true']:hover,
+#stu-paint-dialog #stu-paint-apply:hover:enabled {
+  background: #ffae8b;
+}
+#stu-paint-color {
+  width: 52px;
+  height: 36px;
+  padding: 2px 4px;
+  cursor: pointer;
+}
+#stu-paint-range {
+  flex: 1 1 210px;
+  min-width: 0;
+  margin-inline: 8px;
+}
+#stu-paint-tolerance {
+  accent-color: var(--accent);
+  padding: 0;
+  cursor: pointer;
+}
+#stu-paint-tolerance:focus-visible {
+  outline: 2px solid var(--accent);
+}
+#stu-paint-value {
+  min-width: 3ch;
+  font-variant-numeric: tabular-nums;
+}
+#stu-paint-hint {
+  margin: 0;
+  padding: 0 16px 12px;
+  font-size: 13px;
+  color: var(--muted);
+}
+#stu-paint-footer {
+  border-top: 1px solid var(--line);
+  justify-content: flex-end;
+}
+#stu-paint-status {
+  flex: 1 1 200px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+@media (max-width: 640px), (max-height: 540px) {
+  #stu-paint-controls,
+  #stu-paint-footer,
+  #stu-paint-title {
+    padding: 8px;
+    gap: 6px;
+  }
+  #stu-paint-dialog button {
+    padding: 6px 8px;
+  }
+  #stu-paint-range {
+    flex-basis: 152px;
+    margin: 0;
+  }
+  #stu-paint-hint {
+    padding: 0 8px 8px;
+  }
+}

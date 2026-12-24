@@ -954,3 +954,81 @@ test('cancelling an original download saves nothing and retains the selection to
   provider.setGate(null)
   assert.equal((await request(apply)).item.kind,'image')
 })
+
+const flux = {profile:'dem-flux',model:'flux2-klein-4b'}
+test('FLUX edits only selected photos locally, with a longer deadline and no planning or search',async t=>{
+  const timeouts=[]
+  const timeout=AbortSignal.timeout
+  t.mock.method(AbortSignal,'timeout',ms=>{timeouts.push(ms);return timeout(ms)})
+  const edits=[]
+  const {request,put,calls,queries,approvals}=fixture(t,{localEditor:async(data,prompt,signal)=>{
+    signal.throwIfAborted()
+    edits.push(prompt)
+    assert.deepEqual(data,photo)
+    return photos[2]
+  }})
+  const file=await put()
+  assert.equal(timeouts.at(-1),300000)
+  const args={...image,...flux,prompt:'Перекрась стол в зелёный'}
+  await assert.rejects(request(args),/фото/)
+  await assert.rejects(request({...args,mode:'deck'}),/фото/)
+  await assert.rejects(request({...args,id:file.id,model:'other'}))
+  const {item,text}=await request({...args,id:file.id})
+  assert.equal(timeouts.at(-1),3600000)
+  assert.match(text,/локально/)
+  assert.equal(item.parentId,file.id)
+  assert.deepEqual(edits,[args.prompt])
+  assert.deepEqual([calls,queries,approvals],[[],[],[]])
+})
+test('hybrid mode offers FLUX first and binds the edit to the source file and original prompt',async t=>{
+  const edits=[]
+  const timeouts=[]
+  const timeout=AbortSignal.timeout
+  t.mock.method(AbortSignal,'timeout',ms=>{timeouts.push(ms);return timeout(ms)})
+  const {request,put,responses,queries,approvals}=fixture(t,{localEditor:async(data,prompt)=>{
+    assert.deepEqual(data,photo)
+    edits.push(prompt)
+    return photos[2]
+  }})
+  const file=await put()
+  const prompt='Добавь вазу на стол'
+  for (const reply of ['{"imageQuery":"ваза"}','Не могу рисовать','bad plan']) {
+    responses.push(reply)
+    const {offer,text}=await request({...image,id:file.id,prompt})
+    assert.deepEqual(offer.editors.map(x=>x.model),[flux.model,drawing.model])
+    assert.match(text,/локально/)
+    assert.equal(edits.length,0)
+    const apply={action:'applyEditor',index:0,token:offer.token,id:'other',prompt:'other'}
+    assert.equal((await request(apply)).item.parentId,file.id)
+    assert.equal(timeouts.at(-1),3600000)
+    assert.deepEqual(edits.splice(0),[prompt])
+    await assert.rejects(request(apply),/устарело/)
+  }
+  assert.equal(approvals.length,3)
+  assert.deepEqual(queries,[])
+})
+test('failed text planning offers a local edit, respecting refused consent and cancellation',async t=>{
+  let allow=true
+  const {request,put}=fixture(t,{consent:async()=>allow,askAlice:async()=>{throw Error('offline')},
+    localEditor:async(_,__,signal)=>{
+      request({action:'cancel'})
+      signal.throwIfAborted()
+    }})
+  const args={...image,id:(await put()).id,prompt:'Замени фон на пляж'}
+  allow=false
+  await assert.rejects(request(args),/отмен/)
+  allow=true
+  const {offer}=await request(args)
+  assert.equal(offer.editors[0].model,flux.model)
+  await assert.rejects(request({action:'applyEditor',token:offer.token,index:0}),/Остановлено/)
+  assert.equal((await request({action:'list'})).length,1)
+})
+
+test('unsupported Images API offers FLUX for edits only, and never starts it automatically',async t=>{
+  const {request,put}=fixture(t,{localEditor:async()=>assert.fail('automatic edit')})
+  t.mock.method(globalThis,'fetch',async()=>new Response('',{status:404}))
+  assert.equal((await request({...image,...drawing})).offer.editors,undefined)
+  const {offer}=await request({...image,...drawing,id:(await put()).id,prompt:'Измени фон на фото'})
+  assert.deepEqual(offer.editors.map(x=>x.model),[flux.model])
+  assert.equal(offer.editors[0].local,true)
+})

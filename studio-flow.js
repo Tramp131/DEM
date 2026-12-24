@@ -1,14 +1,17 @@
 'use strict'
 const { randomUUID, createHash } = require('node:crypto')
 const { imageInfo } = require('./images')
+const { detectPaint, paintMessages, resolvePaint } = require('./studio-paint-intent')
 const { rankingMessages, rankCandidates } = require('./studio-ranking')
 const { containsSecret } = require('./alice-prompts')
 const { composeMessages, parseComposition, queryFallback } = require('./studio-composition')
 
+const flux = { profile:'dem-flux', model:'flux2-klein-4b', name:'FLUX.2 klein 4B · локально' }
 const free = { profile:'alice-free', model:'alice-free' }
 // The visible previews can take up to 24 MiB. Keep previous batches in
 // memory only, with a separate hard bound per pending search.
 const MAX_CHOICE_BYTES = 96 * 1024 * 1024
+const planningBlocked = error => /отменена|секрет|изменилось|не подключена/i.test(error.message)
 const expired = () => Error('Предложение устарело. Отправьте задание ещё раз.')
 const unavailable = error => error.code === 'NO_IMAGE' || [400, 404, 405, 415, 422, 501].includes(error.status)
 const imageOnly = /(?:^|\/)(?:gpt-image|dall-e|flux|stable-diffusion|sdxl|imagen)(?:[-./]|$)/i
@@ -29,7 +32,7 @@ function searchQuery(phrase) {
 }
 
 function createFlow({
-  accounts, consent, askAlice, askConnected, draw, searchImages,
+  accounts, consent, askAlice, askConnected, draw, searchImages, localEditor,
   prepare, transform, makeDeck, selected, imageResult,
 }) {
   // At most one draft per tab. Cached photos live with their draft and
@@ -81,23 +84,108 @@ function createFlow({
     signal.throwIfAborted()
     return { content:aliceContent(content) }
   }
+  // Only an explicit user selection may send the photo to a second provider.
+  // Remember the destination in main so a changed connection cannot take its place.
+  function availableEditors(localOnly = false) {
+    const editors = localEditor ? [flux] : []
+    if (localOnly) return editors
+    for (const p of accounts.visible()) {
+      if (!p.id || p.type !== 'openai' || p.auth || p.preset === 'alice' || p.signedOut || p.planDisabled) continue
+      for (const model of new Set([...(p.models || []), p.model])) {
+        if (typeof model !== 'string' || !model || !imageOnly.test(model)) continue
+        const editor = modelSelection({profile:p.id,model})
+        if (editor.generator) editors.push({...editor, name:p.name || p.id})
+      }
+    }
+    return editors
+  }
+  async function editLocally(file, prompt, signal) {
+    signal.throwIfAborted()
+    const data = await localEditor(file.data, prompt, signal)
+    signal.throwIfAborted()
+    const item = await imageResult(data, file, signal)
+    clear('image')
+    return {item, text:'FLUX.2 klein 4B обработала фото локально. Исходное фото сохранено.'}
+  }
+  async function applyEditor(draft, index, signal) {
+    const editor = Number.isInteger(index) && draft.editors?.[index]
+    if (!editor || draft.groups || draft.mode !== 'image' || !draft.id) throw expired()
+    if (editor === flux) return editLocally(await selected(draft.id,'image'), draft.editPrompt, signal)
+    const active = modelSelection(editor)
+    if (!active.generator || active.url !== editor.url) throw expired()
+    const file = await selected(draft.id,'image')
+    const data = await draw(active,draft.editPrompt,file,signal)
+    signal.throwIfAborted()
+    const item = await imageResult(data,file,signal)
+    clear(draft.mode)
+    return {item, text:'Редактор подготовил новую версию. Исходное фото сохранено.'}
+  }
+  async function paintPreview(draft, spec, file, prompt, intent, signal) {
+    const info = {
+      purpose:'Выбор объекта и цвета для локальной перекраски',
+      data:'Только текст задания. Фотография останется на компьютере.', prompt,
+    }
+    let reply
+    if (!spec.generator) {
+      try { reply = await plan(spec, paintMessages(prompt), info, signal) }
+      catch (error) {
+        signal.throwIfAborted()
+        if (!intent.color || planningBlocked(error)) throw error
+      }
+    }
+    signal.throwIfAborted()
+    const paint = resolvePaint(intent, reply, prompt)
+    if (!paint) throw Error('Укажите цвет для перекраски, например «зелёный» или #32934a.')
+    draft.paint = paint
+    draft.token = randomUUID()
+    keep(draft)
+    const recolor = {token:draft.token, ...paint, dataUrl:dataURL(file.data)}
+    return {recolor, text:'Проверьте выделение и цвет. Изменения сохранятся отдельной версией.'}
+  }
+  async function applyRecolor(draft, args, signal) {
+    if (!draft.paint || draft.mode !== 'image' || !draft.id) throw expired()
+    const {color, tolerance, points} = args
+    const unit = x => Number.isFinite(x) && x >= 0 && x <= 1
+    if (typeof color !== 'string' || !/^#[a-f0-9]{6}$/i.test(color) ||
+        !Number.isInteger(tolerance) || tolerance < 1 || tolerance > 100 ||
+        !Array.isArray(points) || points.length > 16)
+      throw Error('Проверьте цвет и параметры выделения.')
+    const seeds = Array.from(points, p => {
+      if (!p || !unit(p.x) || !unit(p.y) || typeof p.exclude !== 'boolean')
+        throw Error('Укажите точку на фото.')
+      return {x:p.x, y:p.y, exclude:p.exclude}
+    })
+    if ((draft.paint.anchor === 'manual' || seeds.length) && !seeds.some(p=>!p.exclude))
+      throw Error('Укажите область перекраски на фото.')
+    const file = await selected(draft.id,'image')
+    const item = await transform(file, {}, signal, {anchor:draft.paint.anchor,color,tolerance,points:seeds})
+    clear(draft.mode)
+    return { item, text:'Цвет изменён локально. Исходное фото сохранено.' }
+  }
   function offer(draft, text) {
     draft.token = randomUUID()
     draft.groups = null
     keep(draft)
     const queries = draft.targets.map(t => t.query)
-    return { text, offer:{ token:draft.token, queries } }
+    const offer = {token:draft.token, queries}
+    if (draft.editors?.length) offer.editors = draft.editors.map(editor => editor === flux
+      ? {name:flux.name, model:flux.model, local:true} : {name:editor.name, model:editor.model})
+    return {text,offer}
   }
   function propose(draft, generationFailed = false) {
     const prefix = draft.retry ? 'После выбора фото я отдельно запрошу текст слайдов у модели. ' : draft.mode === 'deck'
       ? (draft.result.slides ? 'План презентации готов. ' : 'Правки подготовлены. ') : ''
+    if (draft.editPrompt) draft.editors = availableEditors(generationFailed)
     const action = draft.mode === 'image' && draft.id
       ? 'Найти другое изображение вместо художественной правки? Оригинал сохранится.'
       : 'Поискать подходящие изображения?'
     const reason = generationFailed ? 'Модель не смогла создать изображение. ' :
       'В этом режиме модель не генерирует изображения. '
-    return offer(draft, prefix + reason + action +
-      ' Проверьте фразы ниже. Встроенный браузер DEM отправит их целиком, без сокращений, только в Яндекс Картинки. Перед публикацией проверьте права на изображения.' +
+    const edit = draft.editors?.[0] === flux
+      ? 'Можно изменить исходное фото локально с помощью FLUX.2 klein 4B. '
+      : draft.editors?.length ? 'Можно передать исходное фото подключённому редактору. DEM запросит подтверждение. ' : ''
+    return offer(draft, prefix + reason + edit + action +
+      ' Проверьте фразы ниже. Если вы выберете поиск, встроенный браузер DEM отправит их целиком, без сокращений, только в Яндекс Картинки. Перед публикацией проверьте права на изображения.' +
       (draft.mode === 'deck' ? ' Затем с вашего разрешения модель сравнит названия и описания с темой слайда и предложит по три варианта.' : ''))
   }
   function assign(draft, target, bytes, credit) {
@@ -147,10 +235,20 @@ function createFlow({
   async function compose(args, signal) {
     const { mode, id, prompt } = args
     if (!['deck','image'].includes(mode)) throw Error('Выберите вкладку Студии')
-    const spec = modelSelection(args)
+    const spec = args.profile === flux.profile ? flux : modelSelection(args)
+    if (spec === flux) {
+      if (!localEditor || args.model !== flux.model) throw Error('Локальный редактор FLUX.2 klein 4B недоступен.')
+      if (mode !== 'image' || !id) throw Error('Откройте исходное фото во вкладке «Изображения».')
+    }
     const { file, payload, kind, aliases, info } = await prepare(args, signal)
     clear(mode)
+    if (spec === flux) return editLocally(file, payload.task, signal)
     const draft = { mode, id, aliases, spec:spec.generator ? free : spec }
+    if (kind === 'transform') {
+      const intent = detectPaint(prompt)
+      if (intent) return paintPreview(draft,spec,file,prompt,intent,signal)
+      draft.editPrompt = prompt
+    }
     if (mode === 'image' && spec.canDraw) {
       try {
         const bytes = await draw(spec, prompt, file, signal)
@@ -158,7 +256,7 @@ function createFlow({
       } catch (error) {
         signal.throwIfAborted()
         if (!unavailable(error)) throw error
-        const query = queryFallback(prompt)
+        const query = queryFallback(prompt) || (localEditor && file ? 'фото' : '')
         if (!query) throw Error('Уточните, что должно быть на изображении.')
         draft.targets = [{ query }]
         return propose(draft, true)
@@ -167,9 +265,24 @@ function createFlow({
     const messages = composeMessages(kind, payload)
     if (spec.generator)
       info.purpose = 'Алиса AI подготовит текст и структуру слайдов. Выбранная модель создаст иллюстрации после отдельного подтверждения.'
-    const reply = await plan(draft.spec, messages, info, signal)
-    signal.throwIfAborted()
-    const { answer, result, targets, needsText } = parseComposition(reply, kind, payload)
+    let composition, reply
+    try {
+      reply = await plan(draft.spec, messages, info, signal)
+      signal.throwIfAborted()
+      composition = parseComposition(reply, kind, payload)
+    } catch (error) {
+      signal.throwIfAborted()
+      // An unavailable or malformed plan may offer the original request
+      // for explicit editing. Never treat model output as an edit instruction.
+      if (!draft.editPrompt || planningBlocked(error)) throw error
+      if (!localEditor && (!reply || !/(?:добав|убер|удали|дорис|замен|перерис|remove|replace|redraw|add\b)/iu.test(prompt) ||
+          !availableEditors().length)) throw error
+      const query = queryFallback(prompt) || (localEditor ? 'фото' : '')
+      if (!query) throw error
+      draft.targets = [{query}]
+      return propose(draft)
+    }
+    const { answer, result, targets, needsText } = composition
     if (needsText) {
       const query = queryFallback(prompt)
       if (!query) throw Error('Уточните тему для поиска изображения.')
@@ -371,13 +484,16 @@ function createFlow({
     }
     return finish(draft, signal, images)
   }
-  return async function run(args, signal) {
+  async function run(args, signal) {
     if (args.action === 'compose') return compose(args, signal)
     const draft = lookup(args.token)
     if (args.action === 'discard') {
       clear(draft.mode)
       return { text:'Задание отменено. Файлы остались без изменений.' }
     }
+    if (args.action === 'applyRecolor') return applyRecolor(draft,args,signal)
+    if (draft.paint) throw expired()
+    if (args.action === 'applyEditor') return applyEditor(draft,args.index,signal)
     if (args.action === 'search') return search(draft, args.queries, signal)
     if (args.action === 'more') return more(draft, args.index, args.query, signal)
     if (args.action === 'choicePage') return choicePage(draft, args.index, args.page, signal)
@@ -390,5 +506,13 @@ function createFlow({
     })
     return applyOriginals(draft, picked, signal)
   }
+  run.usesLocalEditor = args => {
+    if (!localEditor) return false
+    if (args?.action === 'compose') return args.mode === 'image' && args.profile === flux.profile && args.model === flux.model
+    if (args?.action !== 'applyEditor' || !Number.isInteger(args.index)) return false
+    const draft = drafts.get('image')
+    return draft?.token === args.token && draft?.editors?.[args.index] === flux
+  }
+  return run
 }
 module.exports = { createFlow }

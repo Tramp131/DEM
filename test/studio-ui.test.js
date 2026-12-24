@@ -69,7 +69,7 @@ function fixture(items = [], profiles = [], state = {}) {
   const ui = window.demStudio
   ui.init()
   const get = id => { const el = nodes.get(id); assert.ok(el, `Missing ${id}`); return el }
-  return { ui, get, dem, baseCall, requests, attached, writes, state, nodes,
+  return { window, ui, get, dem, baseCall, requests, attached, writes, state, nodes,
     click: async id => { const el = get(id); assert.equal(el.disabled, false); return await el.onclick() } }
 }
 const image = { id: 'im', name: '<img>.png', kind: 'image', mime: 'image/png', size: 20, width: 100, height: 80 }
@@ -1035,4 +1035,161 @@ test('both tabs explain original downloads and retain choices after download fai
     await f.click('stu-choice-0-0')
     assert.equal(f.get('stu-choice-0-0').attributes['aria-pressed'], 'true')
   }
+})
+
+test('local color preview opens before applying and cancelling never saves a version', async()=>{
+  for (const accept of [false,true]) {
+    const f=fixture([image])
+    await f.ui.open([image])
+    const recolor={object:'стол',token:'color-1',dataUrl:'data:image/png;base64,AAAA',color:'#32934a',anchor:'bottom'}
+    const settings={color:'#188140',tolerance:52,points:[]}
+    let preview=false
+    f.window.demPaintDialog=async (data,apply)=>{
+      preview=true
+      assert.equal(data.dataUrl,recolor.dataUrl)
+      if (accept) await apply(settings)
+      return accept
+    }
+    stubResponses(f,{compose:{recolor,text:'Проверьте выделение'},
+      applyRecolor:{item:{...image,id:'new',parentId:image.id},text:'Готово'},discard:{text:'Отменено'}})
+    await compose(f,'Измени цвет стола на зелёный')
+    assert.ok(preview)
+    const changes=f.requests.filter(r=>['applyRecolor','discard'].includes(r.action))
+    assert.deepEqual(changes,[accept?{action:'applyRecolor',token:recolor.token,...settings}:{action:'discard',token:recolor.token}])
+    assert.equal(f.nodes.has('stu-version-new'),accept)
+  }
+})
+
+test('the secondary editor can be selected explicitly without starting a replacement search', async()=>{
+  const f=fixture([image])
+  await f.ui.open([image])
+  const offer={token:'edit',queries:['ваза'],editors:[{name:'Локальный редактор',model:'gpt-image-1'}]}
+  stubResponses(f,{compose:{offer,text:'Выберите редактор'},applyEditor:{item:{...image,id:'edited',parentId:image.id},text:'Готово'}})
+  await compose(f,'Добавь вазу')
+  assert.equal(f.requests.filter(x=>x.action==='applyEditor').length,0)
+  await f.click('stu-edit-photo')
+  assert.deepEqual(f.requests.find(x=>x.action==='applyEditor'),{action:'applyEditor',token:'edit',index:0})
+  assert.equal(f.requests.some(x=>x.action==='search'),false)
+  assert.ok(f.nodes.has('stu-version-edited'))
+})
+
+
+test('local photo model is gated to an existing image and preserves Alice by default', async () => {
+  for (const enabled of [false, true]) {
+    const f = fixture([image, deck], [profile])
+    f.dem.localPhotoEditor = enabled
+    await f.ui.open([image])
+    const picker = f.get('stu-compose-model')
+    assert.equal(picker.value, 'alice-free')
+    assert.equal(picker.options.some(x => x.textContent === 'FLUX.2 klein 4B · локально'), enabled)
+    assert.ok(picker.options.some(x => x.textContent === 'text'))
+    await f.click('stu-tab-deck')
+    assert.equal(f.get('stu-compose-model').options.some(x => x.textContent.includes('klein')), false)
+  }
+  const f = fixture()
+  f.dem.localPhotoEditor = true
+  await f.ui.open()
+  await f.click('stu-tab-image')
+  assert.equal(f.get('stu-compose-model').options.some(x => x.textContent.includes('klein')), false)
+})
+
+test('direct local photo editing uses the exact selected model, shows wait guidance and supports cancellation', async () => {
+  const f = fixture([image])
+  let progress, unsubscribed = 0
+  f.dem.onLocalPhotoProgress = fn => { progress = fn; return () => { unsubscribed++ } }
+  f.dem.localPhotoEditor = true
+  await f.ui.open([image])
+  const picker = f.get('stu-compose-model')
+  picker.value = JSON.stringify(['dem-flux', 'flux2-klein-4b'])
+  picker.onchange()
+  assert.equal(f.get('stu-local-photo-help').hidden, false)
+  assert.match(f.get('stu-local-photo-help').textContent, /5 ГБ.*подтверждения.*локально.*по-русски/)
+  const pending = Promise.withResolvers()
+  stubResponses(f, { compose: () => pending.promise, cancel: () => pending.resolve({ text: 'Остановлено' }) })
+  const running = compose(f, 'Make the table green')
+  await new Promise(setImmediate)
+  assert.deepEqual(f.requests.find(x => x.action === 'compose'), {
+    action: 'compose', mode: 'image', id: 'im', profile: 'dem-flux', model: 'flux2-klein-4b', prompt: 'Make the table green',
+  })
+  assert.match(f.get('stu-progress').textContent, /несколько минут/)
+  assert.equal(f.get('stu-cancel').hidden, false)
+  progress('Загрузка модели: 42%')
+  assert.equal(f.get('stu-progress').textContent, 'Загрузка модели: 42%')
+  await f.click('stu-cancel')
+  progress('Поздний прогресс')
+  assert.notEqual(f.get('stu-progress').textContent, 'Поздний прогресс')
+  await running
+  assert.equal(unsubscribed, 1)
+  progress('Снова поздний прогресс')
+  assert.notEqual(f.get('stu-progress').textContent, 'Снова поздний прогресс')
+  assert.equal(f.get('stu-compose-prompt').value, 'Make the table green')
+})
+
+test('offered local photo editor shows local guidance and can be cancelled during a long wait', async () => {
+  const f = fixture([image])
+  await f.ui.open([image])
+  const pending = Promise.withResolvers()
+  stubResponses(f, {
+    compose: { offer: { token: 'local-offer', queries: ['ваза'], editors: [{ name: 'FLUX.2 klein 4B · локально', model: 'flux2-klein-4b', local: true }] } },
+    applyEditor: () => pending.promise,
+    cancel: () => pending.resolve({ text: 'Остановлено' }),
+  })
+  await compose(f, 'Добавь вазу')
+  assert.equal(f.get('stu-edit-provider').options[0].textContent, 'FLUX.2 klein 4B · локально')
+  const running = f.click('stu-edit-photo')
+  await new Promise(setImmediate)
+  assert.match(f.get('stu-progress').textContent, /несколько минут/)
+  assert.equal(f.get('stu-cancel').hidden, false)
+  await f.click('stu-cancel')
+  await running
+  assert.deepEqual(f.requests.find(x => x.action === 'applyEditor'), { action: 'applyEditor', token: 'local-offer', index: 0 })
+})
+
+
+test('local editor progress ends on completion and provider guidance follows the selection', async () => {
+  const f = fixture([image])
+  let progress, unsubscribed = 0
+  f.dem.onLocalPhotoProgress = fn => { progress = fn; return () => { unsubscribed++ } }
+  await f.ui.open([image])
+  const pending = Promise.withResolvers()
+  stubResponses(f, {
+    compose: { offer: { token: 'progress-offer', queries: ['ваза'], editors: [
+      { name: 'Cloud', model: 'image' },
+      { name: 'FLUX.2 klein 4B · локально', model: 'flux2-klein-4b', local: true },
+    ] } },
+    applyEditor: () => pending.promise,
+  })
+  await compose(f, 'Добавь вазу')
+  const provider = f.get('stu-edit-provider'), help = f.get('stu-edit-provider-help')
+  assert.match(help.textContent, /отправлены облачному редактору/)
+  assert.doesNotMatch(help.textContent, /локально/)
+  provider.value = '1'
+  provider.onchange()
+  assert.match(help.textContent, /Фото обрабатывается локально/)
+  assert.doesNotMatch(help.textContent, /облачному/)
+  const running = f.click('stu-edit-photo')
+  await new Promise(setImmediate)
+  progress('Проверка файлов модели…')
+  assert.equal(f.get('stu-progress').textContent, 'Проверка файлов модели…')
+  pending.resolve({ item: { ...image, id: 'local-result', parentId: image.id }, text: 'Готово' })
+  await running
+  assert.equal(unsubscribed, 1)
+  progress('Поздний прогресс')
+  assert.notEqual(f.get('stu-progress').textContent, 'Поздний прогресс')
+  assert.equal(f.get('stu-progress').hidden, true)
+})
+
+test('switching from chat to FLUX sends only the edit, without the prior conversation', async () => {
+  const f = fixture([image])
+  f.dem.localPhotoEditor = true
+  await f.ui.open([image])
+  stubResponses(f, { compose: { text:'Какая нужна правка?' } })
+  await compose(f, 'Расскажи о своих возможностях')
+  const picker = f.get('stu-compose-model')
+  picker.value = JSON.stringify(['dem-flux', 'flux2-klein-4b'])
+  picker.onchange()
+  await compose(f, 'Добавь красное яблоко')
+  const request = f.requests.filter(x => x.action === 'compose').at(-1)
+  assert.equal(request.profile, 'dem-flux')
+  assert.equal(request.prompt, 'Добавь красное яблоко')
 })

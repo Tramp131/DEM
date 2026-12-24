@@ -643,15 +643,23 @@
     ui.cancel.hidden = !activeJob?.cancelable
     ui.cancel.disabled = !activeJob || activeJob.cancelRequested
   }
-  async function perform(message, work, apply, cancelable = false, inDialog = false) {
+  async function perform(message, work, apply, cancelable = false, inDialog = false, localPhoto = false) {
     if (activeJob) return
     const job = activeJob = { cancelable, cancelRequested: false, started: false, progress: inDialog ? message : '' }
+    let unsubscribeProgress
     updateBusy()
     report(inDialog ? '' : message)
     try {
       await previewQueue
       if (job.cancelRequested) { report('Остановлено'); return false }
       job.started = true
+      if (localPhoto && typeof dem.onLocalPhotoProgress === 'function') {
+        unsubscribeProgress = dem.onLocalPhotoProgress(status => {
+          if (activeJob !== job || !job.cancelable || job.cancelRequested || typeof status !== 'string' || !status.trim()) return
+          job.progress = status
+          updateBusy()
+        })
+      }
       const result = await work()
       // A completed replacement has already rotated the draft token in main.
       // A stop arriving during IPC delivery must not strand the other picks.
@@ -667,6 +675,7 @@
       else reportError(error)
       return false
     } finally {
+      if (typeof unsubscribeProgress === 'function') unsubscribeProgress()
       activeJob = null
       updateBusy()
     }
@@ -738,11 +747,19 @@
     return profile === 'alice-free' && model === 'alice-free' ? 'alice-free' : JSON.stringify([profile, model])
   }
 
+  const localPhotoHelp = 'При первой установке DEM скачает около 5 ГБ после подтверждения. Фото обрабатывается локально. Пишите по-русски или по-английски.'
+  const localPhotoWaiting = 'FLUX.2 klein: загрузка модели или обработка фото… Это может занять несколько минут. Можно отменить.'
+
   function modelPicker(chat) {
     const model = select('stu-compose-model', [['alice-free', 'Алиса AI']], 'alice-free')
     const catalog = new Map([['alice-free', { profile: 'alice-free', model: 'alice-free' }]])
+    if (dem.localPhotoEditor === true && mode === 'image' && current()?.kind === 'image') {
+      const key = modelKey('dem-flux', 'flux2-klein-4b')
+      catalog.set(key, { profile: 'dem-flux', model: 'flux2-klein-4b' })
+      model.append(option(key, 'FLUX.2 klein 4B · локально'))
+    }
     for (const p of typeof profiles === 'undefined' ? [] : profiles) {
-      if (!p.id || p.signedOut || p.planDisabled) continue
+      if (!p.id || p.id === 'dem-flux' || p.signedOut || p.planDisabled) continue
       const names = new Set([...(Array.isArray(p.models) ? p.models : []), p.model]
         .filter(name => typeof name === 'string' && name.trim()))
       if (!names.size) continue
@@ -756,10 +773,16 @@
       model.append(group)
     }
     model.value = catalog.has(chat.model) ? chat.model : 'alice-free'
-    model.onchange = () => { chat.model = model.value }
+    const help = note(localPhotoHelp)
+    help.id = 'stu-local-photo-help'
+    help.hidden = catalog.get(model.value)?.profile !== 'dem-flux'
+    model.onchange = () => {
+      chat.model = model.value
+      help.hidden = catalog.get(model.value)?.profile !== 'dem-flux'
+    }
     model.disabled = !!chat.pending
     model.setAttribute('aria-label', 'Модель')
-    return { model, catalog }
+    return { model, catalog, help }
   }
 
   function renderAttachments(chat) {
@@ -871,7 +894,7 @@
       chat.model = model.value
       return compose(prompt.value.trim(), selection)
     }
-    const { model, catalog } = modelPicker(chat)
+    const { model, catalog, help } = modelPicker(chat)
     const send = button('stu-compose-send', 'Отправить', submit, 'stu-primary')
     send.disabled = !!chat.pending
     composer.addEventListener('submit', event => { event.preventDefault(); submit() })
@@ -889,7 +912,7 @@
     if (mode === 'deck') composer.append(renderAttachments(chat))
     const toolbar = make('div', 'stu-composer-toolbar')
     toolbar.append(model, send)
-    composer.append(toolbar)
+    composer.append(toolbar, help)
     panel.append(header, log, choosing ? pending : composer)
     ui.editorFields.replaceChildren(panel)
     ui.progress = progress
@@ -980,6 +1003,21 @@
     const targetMissing = pending.id && !items.has(pending.id)
     if (targetMissing) block.append(note('Исходный файл недоступен. Отклоните предложение или откройте файл заново.'))
     if (pending.queries) {
+      if (pending.editors?.length && mode === 'image' && pending.id) {
+        const editor = select('stu-edit-provider',pending.editors.map(({name,model,local},i)=>[String(i),local ? name : name+' · '+model]),'0')
+        const edit = button('stu-edit-photo','Редактировать исходное фото',() =>
+          continueSearch('applyEditor',Number(editor.value)), 'stu-primary')
+        edit.disabled = !!targetMissing
+        const help = note('')
+        help.id = 'stu-edit-provider-help'
+        editor.onchange = () => {
+          help.textContent = pending.editors[Number(editor.value)]?.local === true
+            ? localPhotoHelp
+            : 'После отдельного подтверждения исходное фото и задание будут отправлены облачному редактору.'
+        }
+        editor.onchange()
+        block.append(label('Редактор изображений',editor),edit,help)
+      }
       block.append(make('h4', '', 'Запросы для поиска изображений'))
       const queries = make('div', 'stu-search-queries')
       const error = make('p', 'stu-search-validation')
@@ -1176,7 +1214,7 @@
     const context = chat.context.slice(-6).map(message =>
       `${message.role === 'user' ? 'Пользователь' : 'ИИ'}: ${message.text}`).join('\n')
     const request = { action: 'compose', mode, ...selection,
-      prompt: promptWithContext(prompt, context),
+      prompt: selection.profile === 'dem-flux' ? prompt : promptWithContext(prompt, context),
       ...(id ? { id } : {}), ...(images.length ? { images } : {}),
     }
     chat.prompt = ''
@@ -1184,8 +1222,8 @@
     renderEditor()
     const name = selection.profile === 'alice-free' ? 'Алиса AI' : 'Модель'
     const status = mode === 'deck' ? ' готовит слайды…' : ' работает над изображением…'
-    const ok = await perform(name + status, () => dem.studio(request),
-      response => receiveResponse(response, { action: 'compose', id, prompt, images }), true, true)
+    const ok = await perform(selection.profile === 'dem-flux' ? localPhotoWaiting : name + status, () => dem.studio(request),
+      response => receiveResponse(response, { action: 'compose', id, prompt, images }), true, true, selection.profile === 'dem-flux')
     if (!ok) {
       chat.prompt = prompt
       chat.messages.push({ role: 'notice', text: ui.status.textContent })
@@ -1238,6 +1276,7 @@
     if (activeJob || !pending) return
     if (action !== 'discard' && pending.id && !items.has(pending.id)) return
     const request = { action, token: pending.token }
+    if (action === 'applyEditor') request.index = queries
     if (action === 'apply') {
       if (!pending.groups?.every((group, index) => group.options.some(asset => asset.id === pending.selected[index]))) return
       request.ids = pending.selected
@@ -1246,11 +1285,12 @@
       pending.queries = queries
       request.queries = queries
     }
-    const status = { search: mode === 'deck' ? 'Ищу и сравниваю изображения…' : 'Ищу изображения…', discard: 'Отмена поиска…', apply: 'Загружаю оригиналы с сайтов-источников…' }
+    const localPhoto = action === 'applyEditor' && pending.editors?.[queries]?.local === true
+    const status = { applyEditor: localPhoto ? localPhotoWaiting : 'Редактор обрабатывает фотографию… Это может занять несколько минут. Можно отменить.', search: mode === 'deck' ? 'Ищу и сравниваю изображения…' : 'Ищу изображения…', discard: 'Отмена поиска…', apply: 'Загружаю оригиналы с сайтов-источников…' }
     const credit = action === 'apply' && mode === 'image'
       ? pending.groups[0].options.find(asset => asset.id === pending.selected[0]) : null
     const ok = await perform(status[action], () => dem.studio(request),
-      response => receiveResponse(response, { ...pending, action, credit }), action !== 'discard', true)
+      response => receiveResponse(response, { ...pending, action, credit }), action !== 'discard', true, localPhoto)
     if (!ok) {
       // Electron IPC preserves the message but drops custom error properties.
       if (action === 'discard' || ui.status.textContent.includes('Предложение устарело')) {
@@ -1265,6 +1305,15 @@
   async function receiveResponse(response, { action, id, prompt, images = [], targetName = items.get(id)?.name, fromChat, credit }) {
     if (!response || typeof response !== 'object') throw Error('Студия не получила ответ')
     const chat = thread()
+    if (response.recolor && mode === 'image' && id && action === 'compose') {
+      const {token} = response.recolor
+      let result
+      const ok = await window.demPaintDialog(response.recolor, async ({color,tolerance,points}) => {
+        result = await dem.studio({action:'applyRecolor',token,color,tolerance,points})
+      })
+      if (!ok) result = await dem.studio({action:'discard',token})
+      return receiveResponse(result,{action:ok?'applyRecolor':'discard',id,prompt,fromChat})
+    }
     const text = typeof response.text === 'string' ? response.text.trim() : ''
     const { offer, choices, item } = response
     if (item && (modes[mode].kind !== item.kind || !register(item, id))) throw Error('Студия не получила документ нужного типа')
@@ -1276,7 +1325,7 @@
     chat.pending = null
     const origin = { id, prompt, images, targetName }
     if (offer?.token && Array.isArray(offer.queries))
-      chat.pending = { ...origin, token: offer.token, queries: offer.queries, retry: action === 'search' }
+      chat.pending = { ...origin, token: offer.token, queries: offer.queries, editors:offer.editors, retry: action === 'search' }
     else if (choices?.token && Array.isArray(choices.groups) && choices.groups.length) {
       if (choices.groups.some(group => !group.options.length))
         chat.pending = { ...origin, token: choices.token, queries: choices.groups.map(group => group.query), retry: true }

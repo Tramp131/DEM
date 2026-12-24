@@ -1,5 +1,11 @@
 const { contextBridge, ipcRenderer } = require('electron')
 const bridge = {
+  localPhotoEditor: process.argv.includes('--dem-local-photo'),
+  onLocalPhotoProgress(fn) {
+    const listener = (_, text) => fn(text)
+    ipcRenderer.on('local-photo-progress', listener)
+    return () => ipcRenderer.removeListener('local-photo-progress', listener)
+  },
   onUpdate: (fn) => ipcRenderer.on('update', (_, data) => fn(data)),
   onUpdater: (fn) => ipcRenderer.on('updater', (_, data) => fn(data)),
 }

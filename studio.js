@@ -24,7 +24,7 @@ async function askModel(p, messages, signal) {
 }
 function createStudio({
   dir, accounts, consent, pick, selectSave, confirmReplace, render, pdf,
-  askModel: ask = askModel, askAlice, searchImages,
+  askModel: ask = askModel, askAlice, searchImages, localEditor,
 }) {
   const formats = {
     image: {
@@ -98,9 +98,9 @@ function createStudio({
       : generateImage(p, prompt, file?.data, signal))
     return action === 'vision' || action === 'draw' ? result : imageResult(result, file, signal)
   }
-  async function transform(file, options, signal) {
+  async function transform(file, options, signal, paint) {
     if (file?.item.kind !== 'image') throw Error('Выберите изображение')
-    const bytes = await transformImage(file.data, options, (fn, arg) => render(fn, arg, signal))
+    const bytes = await transformImage(file.data, options, (fn, arg) => render(fn, arg, signal), paint)
     return imageResult(bytes, file, signal)
   }
   // Manual actions name items by ID. Models can use only the aliases of this request.
@@ -191,7 +191,7 @@ function createStudio({
     return { kind, file, payload, aliases, info }
   }
   const runFlow = createFlow({
-    accounts, consent, askAlice, searchImages, selected, transform, makeDeck, imageResult,
+    accounts, consent, askAlice, searchImages, localEditor, selected, transform, makeDeck, imageResult,
     draw: (spec, prompt, file, signal) => imageService('draw', spec, file, prompt, signal),
     askConnected: (spec, messages, info, signal) =>
       withModel(spec, info, signal, p => ask(p, messages, signal)),
@@ -255,7 +255,7 @@ function createStudio({
   }
   async function perform(args, signal) {
     const { action, id } = args
-    if (['compose','search','more','choicePage','apply','discard'].includes(action)) return runFlow(args, signal)
+    if (['compose','search','more','choicePage','apply','applyRecolor','applyEditor','discard'].includes(action)) return runFlow(args, signal)
     if (action === 'pick') return importItems(await pick(), signal, true)
     if (action === 'import') return importItems(args.files, signal)
     if (action === 'forget') return library.forget(id)
@@ -311,8 +311,9 @@ function createStudio({
     if (args?.action === 'cancel') return stop()
     if (args?.action === 'list') return library.list()
     if (current) throw Error('Дождитесь завершения операции студии')
+    const timeout = runFlow.usesLocalEditor(args) ? 3600000 : 300000
     const controller = current = new AbortController()
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(300000)])
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)])
     try {
       const value = await perform(args, signal)
       signal.throwIfAborted()
