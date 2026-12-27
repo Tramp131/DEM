@@ -398,6 +398,7 @@ function editServer(
       (p.hasKey && !spec
         ? '<button id="clearKey">Убрать сохранённый ключ</button>'
         : '') +
+      field('context', 'Размер контекста, токенов', p.contextLength || '', 'Пусто — по умолчанию сервера') +
       '<div class="row"><label for="models" class="grow">Модель</label><button id="probe">' +
       icon('refresh-cw') +
       'Получить модели</button></div>' +
@@ -429,6 +430,7 @@ function editServer(
     type: spec?.type || $('#type').value,
     key: key.value,
     clearKey,
+    contextLength: $('#context').value,
     model: $('#models').value || $('#custom').value,
     models: list,
   })

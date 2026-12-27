@@ -39,6 +39,8 @@ $profileDir = Join-Path $env:TEMP ("DEM-dev-" + [guid]::NewGuid().ToString())
 | --- | --- |
 | `index.html`, `ui.js`, `style.css`, `roles.js`, `roles.css` | Чаты, роли, поток ответа, терминал и состояние интерфейса |
 | `preload.js`, `main.js` | Ограниченный интерфейс IPC, окна Electron, профиль, выбор папки, цикл действий и возврат результата модели |
+| `agent-loop.js`, `provider-adapters.js`, `context.js` | Цикл действий, различия провайдеров, бюджет контекста |
+| `net.js`, `store.js` | Повторы и таймаут простоя, настройки с запасной копией |
 | `computer.js`, `terminal.js` | Выбор инструментов, распознавание локальной задачи, резервные сценарии, запуск и остановка PowerShell |
 | `confirm.html`, `confirm.js`, `confirm-preload.js` | Изолированное окно разового разрешения |
 | `provider.js`, `responses.js` | Ollama, OpenAI-совместимые API, Claude Messages и отдельный путь для плана ChatGPT |
@@ -49,7 +51,7 @@ $profileDir = Join-Path $env:TEMP ("DEM-dev-" + [guid]::NewGuid().ToString())
 ### Если модель отвечает «нет доступа»
 
 Начни с `node --test test/agent.test.js test/terminal.test.js test/providers.test.js`.
-Проследи путь от текущего запроса через `computer.localTask` и `main.js` до
+Проследи путь от текущего запроса через `computer.localTask` и `agent-loop.js` до
 `run_command`, подтверждения, кода завершения и следующего запроса к той же модели.
 HTTP 200 может содержать обычный текст без вызова инструмента. Проверь и этот случай.
 

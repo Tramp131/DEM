@@ -3,6 +3,8 @@ const fs = require('node:fs'),
   path = require('node:path')
 const { randomUUID } = require('node:crypto')
 const max = 192 * 1024
+// Столько символов файла модель получает за один вызов read_file.
+const pageSize = 24000
 const blocked =
   /^(\.|node_modules$|__pycache__$|target$|dist$|credentials(?:\.|$)|id_(rsa|ed25519))|\.(pem|key|bak|pfx|p12|exe|dll|lnk|sys|com|scr|reg|url|msi|hta|cmd|bat|vbs)$/i
 function resolve(root, rel, create = false) {
@@ -65,7 +67,9 @@ function read(file) {
 }
 const tools = [
   ['list_files', 'List files in a project directory. Use "." for root.'],
-  ['read_file', 'Read one UTF-8 file.'],
+  ['read_file', 'Read one UTF-8 file. Large files come in parts: continue with the offset from the note.'],
+  ['search_files', 'Find a literal text (case-insensitive) in project files. Returns path:line: text.'],
+  ['edit_file', 'Replace one exact fragment in a file you have read. old_text must occur exactly once.'],
   [
     'write_file',
     'Propose a new UTF-8 file or a complete replacement. Read existing file first. Parent directory must exist.',
@@ -82,6 +86,18 @@ const tools = [
           type: 'string',
           description: 'Relative path from project root',
         },
+        ...(name === 'read_file'
+          ? { offset: { type: 'integer', minimum: 0, description: 'Character offset. Default 0.' } }
+          : {}),
+        ...(name === 'search_files'
+          ? { query: { type: 'string', description: 'Text to find. path limits the search to a folder or file.' } }
+          : {}),
+        ...(name === 'edit_file'
+          ? {
+              old_text: { type: 'string', description: 'Exact existing fragment' },
+              new_text: { type: 'string', description: 'Replacement' },
+            }
+          : {}),
         ...(name === 'list_files'
           ? {
               offset: {
@@ -95,16 +111,58 @@ const tools = [
           ? { content: { type: 'string', description: 'Complete file text' } }
           : {}),
       },
-      required: name === 'write_file' ? ['path', 'content'] : ['path'],
+      required: {
+        write_file: ['path', 'content'],
+        search_files: ['query'],
+        edit_file: ['path', 'old_text', 'new_text'],
+      }[name] || ['path'],
     },
   },
 }))
+async function search(root, query, rel = '') {
+  if (typeof query !== 'string' || !query.trim() || query.length > 200)
+    throw Error('Нужна строка поиска до 200 символов')
+  const needle = query.toLowerCase()
+  const found = []
+  let files = 0, limited = false
+  async function visit(name) {
+    if (found.length >= 100 || files >= 2000) return void (limited = true)
+    let full
+    try {
+      full = resolve(root, name)
+    } catch {
+      return
+    }
+    if (fs.statSync(full).isDirectory()) {
+      const entries = await fs.promises.readdir(full)
+      for (const entry of entries.sort())
+        await visit(name && name !== '.' ? name + '/' + entry : entry)
+      return
+    }
+    files++
+    let text
+    try {
+      text = read(full)
+    } catch {
+      return
+    }
+    for (const [i, line] of text.split('\n').entries())
+      if (line.toLowerCase().includes(needle) && found.length < 100)
+        found.push(name + ':' + (i + 1) + ': ' + line.trim().slice(0, 200))
+  }
+  resolve(root, rel)
+  await visit(rel)
+  return (found.join('\n') || 'Совпадений нет') +
+    (limited ? '\n[Поиск ограничен. Уточни query или path.]' : '')
+}
 async function execute(root, call, seen, approve) {
   const { name, arguments: args } = call.function
   if (!tools.some((t) => t.function.name === name))
     throw Error('Неизвестный инструмент')
-  const { path: rel, content, offset } =
-    typeof args === 'string' ? JSON.parse(args) : args
+  const input = typeof args === 'string' ? JSON.parse(args) : args
+  const { path: rel, offset } = input
+  let { content } = input
+  if (name === 'search_files') return search(root, input.query, rel)
   if (name === 'list_files') {
     const page = await listPage(root, rel, offset)
     const text = page.items
@@ -114,10 +172,33 @@ async function execute(root, call, seen, approve) {
       '\n[Список продолжается. Вызови list_files с тем же path и offset: ' + page.nextOffset + ']')
   }
   const file = resolve(root, rel, name === 'write_file')
+  // Файлы, которые модель не видела целиком: полная перезапись для них запрещена.
+  const partial = (seen.partial ||= new Set())
   if (name === 'read_file') {
     const value = read(file)
     seen.set(file, value)
-    return value
+    const start = offset ?? 0
+    if (!Number.isSafeInteger(start) || start < 0) throw Error('Нужен целый неотрицательный offset')
+    if (!start && value.length <= pageSize) {
+      partial.delete(file)
+      return value
+    }
+    partial.add(file)
+    const end = Math.min(value.length, start + pageSize)
+    return value.slice(start, end) + (end < value.length
+      ? '\n[Файл продолжается. Всего символов: ' + value.length + '. Вызови read_file с offset: ' + end + ']'
+      : '\n[Конец файла]')
+  }
+  if (name === 'edit_file') {
+    const { old_text: from, new_text: to } = input
+    if (typeof from !== 'string' || !from || typeof to !== 'string')
+      throw Error('Нужны old_text и new_text')
+    if (!seen.has(file) || read(file) !== seen.get(file))
+      throw Error('Сначала прочитай актуальный файл')
+    const parts = seen.get(file).split(from)
+    if (parts.length !== 2)
+      throw Error(parts.length < 2 ? 'Фрагмент old_text не найден' : 'Фрагмент old_text встречается несколько раз')
+    content = parts.join(to)
   }
   if (
     typeof content !== 'string' ||
@@ -129,6 +210,8 @@ async function execute(root, call, seen, approve) {
   const original = exists ? fs.lstatSync(file) : null
   if (exists && (!seen.has(file) || read(file) !== seen.get(file)))
     throw Error('Сначала прочитай актуальный файл')
+  if (name === 'write_file' && exists && partial.has(file))
+    throw Error('Файл прочитан не целиком. Меняй его через edit_file')
   if (
     !(await approve({ file, content, before: exists ? seen.get(file) : null }))
   )

@@ -77,6 +77,22 @@ function createHistory(dir) {
   let dirty = false
   let fullCleanupPending = false
   const pendingDeletes = new Set()
+  const warnings = []
+  // Повреждённый файл не удаляется: копия остаётся рядом для восстановления.
+  async function readOrDamaged(file) {
+    try {
+      return { value: await readJSON(file) }
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error
+      return { damaged: true, value: null }
+    }
+  }
+  const aside = (file) => io.rename(file, file + '.damaged-' + Date.now())
+  const placeholder = () => [{
+    role: 'assistant',
+    localOnly: true,
+    text: 'Сообщения этого чата не прочитаны: файл повреждён. Копия сохранена в профиле DEM.',
+  }]
   function enqueue(task) {
     const result = queue.then(task)
     queue = result.catch(() => {})
@@ -121,7 +137,8 @@ function createHistory(dir) {
   }
   async function initialize() {
     if (loaded) return cleanupChanged()
-    const checkpoint = await readJSON(checkpointFile)
+    const main = await readOrDamaged(checkpointFile)
+    const checkpoint = main.value
     const revision = checkpoint?.[revisionKey] ?? null
     let value = checkpoint
     if (checkpoint) {
@@ -129,14 +146,25 @@ function createHistory(dir) {
       delete value[revisionKey]
       validate(value, true)
     }
-    const index = await readJSON(indexFile)
+    const journal = await readOrDamaged(indexFile)
+    const index = journal.value
+    if (journal.damaged) {
+      // Записи, на которые ссылался индекс, нельзя отдавать очистке.
+      if (await dataDirectory()) await aside(dataDir)
+      await aside(indexFile)
+      warnings.push('Журнал истории повреждён. Открыта последняя полная копия.')
+    }
+    if (main.damaged) {
+      await aside(checkpointFile)
+      warnings.push('Основной файл истории повреждён. Восстановлено то, что удалось прочитать.')
+    }
     if (index && (index.version !== 1 || !Array.isArray(index.refs) ||
       !Object.hasOwn(index, 'baseRevision') ||
       (index.baseRevision !== null && typeof index.baseRevision !== 'string')))
       throw Error('Неверный индекс истории')
     const recovered = new Map()
     let pending = false
-    if (index && index.baseRevision === revision) {
+    if (index && (main.damaged || index.baseRevision === revision)) {
       validate(index.state)
       const ids = new Set(index.state.chats.map((chat) => chat.id))
       for (const entry of index.refs) {
@@ -149,10 +177,22 @@ function createHistory(dir) {
       const base = new Map((value?.chats || []).map((chat) => [chat.id, chat]))
       const chats = []
       for (const chat of index.state.chats) {
-        const messages = recovered.has(chat.id)
-          ? await readJSON(path.join(dataDir, recovered.get(chat.id)))
-          : base.get(chat.id)?.messages
-        if (!Array.isArray(messages)) throw Error('Нет сообщений чата')
+        let messages = base.get(chat.id)?.messages
+        if (recovered.has(chat.id)) {
+          const file = path.join(dataDir, recovered.get(chat.id))
+          const record = await readOrDamaged(file)
+          if (Array.isArray(record.value)) messages = record.value
+          else {
+            if (record.damaged) await aside(file)
+            recovered.delete(chat.id)
+            warnings.push('Часть сообщений чата «' + (chat.title || chat.id) + '» не прочитана.')
+            messages = Array.isArray(messages) ? messages : placeholder()
+          }
+        }
+        if (!Array.isArray(messages)) {
+          if (!main.damaged) throw Error('Нет сообщений чата')
+          messages = placeholder()
+        }
         chats.push({ ...chat, messages })
       }
       value = { ...index.state, chats }
@@ -163,6 +203,8 @@ function createHistory(dir) {
     refs = recovered
     dirty = pending
     loaded = true
+    // После восстановления сразу записываем целую контрольную точку.
+    if (current && warnings.length) return writeCheckpoint(current)
     // A checkpoint revision makes an obsolete pre-checkpoint index harmless,
     // including after a crash between replacing history.json and removing it.
     if (checkpoint || index) {
@@ -170,7 +212,7 @@ function createHistory(dir) {
       await fullCleanup()
     }
   }
-  async function checkpoint(value) {
+  async function writeCheckpoint(value) {
     const revision = randomUUID()
     await atomicJSON(checkpointFile, { ...value, [revisionKey]: revision })
     current = value
@@ -181,6 +223,9 @@ function createHistory(dir) {
     await fullCleanup()
   }
   return {
+    takeWarning() {
+      return warnings.splice(0).join(' ')
+    },
     load() {
       return enqueue(async () => {
         await initialize()
@@ -218,7 +263,7 @@ function createHistory(dir) {
         if (deleted) {
           // Remove deleted content from both the old checkpoint and message
           // records before acknowledging deletion, rather than retaining a tombstone.
-          await checkpoint(next)
+          await writeCheckpoint(next)
           return
         }
         const nextRefs = new Map(refs)
@@ -255,7 +300,7 @@ function createHistory(dir) {
     flush() {
       return enqueue(async () => {
         await initialize()
-        if (dirty) await checkpoint(current)
+        if (dirty) await writeCheckpoint(current)
       })
     },
   }

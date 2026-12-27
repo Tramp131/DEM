@@ -1,5 +1,6 @@
 'use strict'
 
+const { retryFetch, watched } = require('./net')
 const endpoint = 'https://api.openai.com/v1'
 
 const knownCodes = new Set([
@@ -98,18 +99,21 @@ function token(p) {
   return p.key
 }
 
-async function request(path, key, body, signal) {
+async function request(path, key, body, signal, emit) {
   const headers = { Authorization: 'Bearer ' + key }
   if (body) headers['Content-Type'] = 'application/json'
   let response
   try {
-    response = await fetch(endpoint + path, {
+    const options = {
       method: body ? 'POST' : 'GET',
       headers,
       body: body && JSON.stringify(body),
       signal,
       redirect: 'error',
-    })
+    }
+    response = body
+      ? await retryFetch(endpoint + path, options, () => emit?.({ status: 'Сервис занят, повторяю…', retry: true }))
+      : await fetch(endpoint + path, options)
   } catch (e) {
     if (signal?.aborted) throw Error('Запрос остановлен')
     let cause = e,
@@ -219,7 +223,7 @@ async function chat(p, messages, tools, signal, emit) {
     stream: true,
   }
   if (tools?.length) body.tools = asTools(tools)
-  const r = await request('/responses', token(p), body, signal)
+  const r = await request('/responses', token(p), body, signal, emit)
   if (!r.body) throw Error('API не вернул поток ответа')
   let content = '',
     completed = false,
@@ -295,7 +299,7 @@ async function chat(p, messages, tools, signal, emit) {
       }
     checkSize()
   }
-  for await (let raw of lines(r.body)) {
+  for await (let raw of lines(watched(r.body, signal))) {
     raw = raw.trim()
     if (!raw || !raw.startsWith('data:')) continue
     raw = raw.slice(5).trim()

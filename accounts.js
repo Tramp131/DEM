@@ -206,10 +206,18 @@ function createAccounts({ safeStorage, open, read, write, getHost }) {
       !['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname)
     )
       throw Error('Для передачи ключа по сети используйте HTTPS')
+    const size = d.contextLength === undefined
+      ? old?.contextLength
+      : String(d.contextLength).trim()
+    const contextLength = size ? Number(size) : undefined
+    if (contextLength !== undefined &&
+        (!Number.isInteger(contextLength) || contextLength < 4096 || contextLength > 2000000))
+      throw Error('Размер контекста — целое число от 4096 до 2000000')
     return {
       id: old?.id || randomUUID(),
       type,
       url,
+      contextLength,
       preset: preset?.id,
       name: d.name.trim() || preset?.name || new URL(url).host,
       model: d.model.trim(),

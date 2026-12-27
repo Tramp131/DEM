@@ -786,7 +786,7 @@ function serialize(m) {
   const extra = (m.files || [])
     .map((f) => '\n\nФайл ' + f.name + (f.kind ? '' : ':\n' + f.text))
     .join('')
-  return { role: m.role, content: m.text + extra }
+  return { role: m.role, content: m.text + extra, ...(m.trace?.length ? { trace: m.trace } : {}) }
 }
 function studioIntent(text, files) {
   const deck = files.some(f => f.kind === 'pptx')
@@ -859,7 +859,7 @@ async function submitMessage(fromTerminal) {
     !directAlice && !intent && !web && c && c.messages.some(m => !m.localOnly) &&
     c.route !== route(p) &&
     !confirm(
-      'Сменилось подключение. Отправить историю и вложения этого чата в «' +
+      'Сменилось подключение. Отправить историю, вывод команд и вложения этого чата в «' +
         p.name +
         '» (' +
         p.url +
@@ -893,7 +893,7 @@ async function submitMessage(fromTerminal) {
   c.messages.push(u)
   const history = c.messages
     // Keep unsent messages and attachments from previous versions private.
-    .filter((x) => (x === u || !x.localOnly) && (x.role === 'user' || x.text))
+    .filter((x) => (x === u || !x.localOnly) && (x.role === 'user' || x.text || x.trace?.length))
     .map(serialize)
   const m = {
     role: 'assistant',
@@ -1003,6 +1003,7 @@ async function submitMessage(fromTerminal) {
     if (result.profiles) await syncProfiles(result.profiles)
     m.text = result.text
     m.steps = result.steps
+    if (result.trace) m.trace = result.trace
     if (advice && result.alicePrompt) m.alicePrompt = result.alicePrompt
     if (result.done) {
       if (fromTerminal) u.localOnly = false
@@ -1198,7 +1199,11 @@ async function boot() {
     historyList()
     $('#query').focus()
   })
-  $('#query').oninput = historyList
+  let searchTimer
+  $('#query').oninput = () => {
+    clearTimeout(searchTimer)
+    searchTimer = setTimeout(historyList, 200)
+  }
   click('#collapse', () => {
     $('#side').hidden = true
     $('#expand').hidden = false
@@ -1288,5 +1293,6 @@ async function boot() {
   })
   render()
   input.focus()
+  if (data.warning) notify(data.warning)
 }
 boot()
