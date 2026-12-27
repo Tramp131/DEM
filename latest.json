@@ -1,12 +1,12 @@
 {
-  "version": "0.4.7",
+  "version": "0.4.8",
   "electron": "45.8.2",
-  "sourceSha": "764cd84ce024f4c5edc5965383ca1115bda94b29",
-  "notes": "- Merge pull request #10 from Tramp131/dev\n- DEM 0.4.7: перекраска предметов на фото и локальный редактор FLUX.2 klein 4B\n- Merge pull request #9 from Tramp131/dev\n- DEM 0.4.6: обновлённая Студия, подбор иллюстраций и встроенный Chromium\n- Merge pull request #8 from Tramp131/dev\n- DEM 0.4.5: Алиса AI, подключение AI Pro и поиск в Яндексе\n- Merge pull request #6 from Tramp131/dev\n- test: web-bridge — ECONNRESET при отказе на большое тело тоже считается отказом\n- Версия 0.4.4: подключение вкладки браузера (web-*), правки интерфейса и подтверждений\n- Merge pull request #5 from Tramp131/dev\n- test: пустой временный конфиг git вместо os.devNull для Windows\n- ci: вывод тестов в формате spec, чтобы падения были видны в хвосте лога\n- Версия 0.4.3: студия и офисные файлы, история, изображения, усиленный релиз\n- Merge pull request #4 from Tramp131/dev\n- Версия 0.4.2\n- build: ad-hoc подпись macOS-сборки, чтобы Gatekeeper не писал «повреждено»\n- Merge pull request #3 from Tramp131/dev\n- ci: явно скачивать Electron перед сборкой Windows\n- Merge pull request #2 from Tramp131/dev\n- test: код выхода отсутствующего файла не зависит от ls\n",
+  "sourceSha": "40754052363c37c548d23dee0eb68a2f2ecdc515",
+  "notes": "- Merge pull request #11 from Tramp131/dev\n- DEM 0.4.8: управление контекстом, поиск и правка файлов, восстановление истории и настроек\n- Merge pull request #10 from Tramp131/dev\n- DEM 0.4.7: перекраска предметов на фото и локальный редактор FLUX.2 klein 4B\n- Merge pull request #9 from Tramp131/dev\n- DEM 0.4.6: обновлённая Студия, подбор иллюстраций и встроенный Chromium\n- Merge pull request #8 from Tramp131/dev\n- DEM 0.4.5: Алиса AI, подключение AI Pro и поиск в Яндексе\n- Merge pull request #6 from Tramp131/dev\n- test: web-bridge — ECONNRESET при отказе на большое тело тоже считается отказом\n- Версия 0.4.4: подключение вкладки браузера (web-*), правки интерфейса и подтверждений\n- Merge pull request #5 from Tramp131/dev\n- test: пустой временный конфиг git вместо os.devNull для Windows\n- ci: вывод тестов в формате spec, чтобы падения были видны в хвосте лога\n- Версия 0.4.3: студия и офисные файлы, история, изображения, усиленный релиз\n- Merge pull request #4 from Tramp131/dev\n- Версия 0.4.2\n- build: ad-hoc подпись macOS-сборки, чтобы Gatekeeper не писал «повреждено»\n- Merge pull request #3 from Tramp131/dev\n- ci: явно скачивать Electron перед сборкой Windows\n",
   "bundle": {
-    "file": "app-0.4.7.json.gz",
-    "size": 675758,
-    "sha256": "d31a6e53d57b275d3dbe923ce8dda2be9fccbbb87ad4d3f213aea888275949d2"
+    "file": "app-0.4.8.json.gz",
+    "size": 685477,
+    "sha256": "1e021aeaf09b582db960f40b02ee726cb5314f8a39b3ffe178ef406b7452c066"
   },
-  "releaseUrl": "https://github.com/Tramp131/DEM/releases/tag/v0.4.7"
+  "releaseUrl": "https://github.com/Tramp131/DEM/releases/tag/v0.4.8"
 }
