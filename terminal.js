@@ -160,18 +160,26 @@ function run(command, cwd, signal, onText) {
   )
   return new Promise((resolve, reject) => {
     let output = '',
+      tail = '',
+      shown = 0,
       rest = '',
       directory = cwd,
       truncated = false
     function append(text) {
-      if (!text || truncated) return
-      const available = 262144 - output.length
-      if (text.length > available) {
-        text = text.slice(0, available) + '\n[Вывод ограничен 256 К символов]\n'
-        truncated = true
+      if (!text) return
+      const available = 262144 - shown
+      if (!truncated) {
+        const visible = text.length > available
+          ? text.slice(0, available) + '\n[Вывод ограничен 256 К символов]\n'
+          : text
+        truncated = text.length > available
+        shown += Math.min(text.length, available)
+        output += text.slice(0, available)
+        onText(visible)
+        text = text.slice(available)
       }
-      output += text
-      onText(text)
+      // Сверх предела терминал молчит, но модель получит конец вывода.
+      if (truncated) tail = (tail + text).slice(-32768)
     }
     function errLine(line) {
       const index = line.indexOf(marker)
@@ -210,7 +218,11 @@ function run(command, cwd, signal, onText) {
     child.once('close', (code) => {
       signal.removeEventListener('abort', cancel)
       errLine(rest)
-      resolve({ code, output, directory })
+      resolve({
+        code,
+        output: tail ? output + '\n[Часть вывода пропущена]\n' + tail : output,
+        directory,
+      })
     })
   })
 }
@@ -228,12 +240,18 @@ function forModel(text) {
       '$1[скрыто]',
     )
     .replace(/\b(?:sk-[\w-]{16,}|(?:[ty][01]_|AQAD-)[\w.-]{12,})/g, '[скрыто]')
-  if (filtered.length <= outputLimit) return filtered
-  const suffix = '\n[Вывод сокращён]'
+  return headAndTail(filtered, outputLimit)
+}
+// Ошибки обычно в конце лога, поэтому хвосту достаётся три четверти места.
+function headAndTail(text, limit) {
+  if (text.length <= limit) return text
+  const mark = '\n[Вывод сокращён: середина пропущена]\n'
+  const head = Math.floor((limit - mark.length) / 4)
+  const tail = limit - mark.length - head
   return (
-    filtered
-      .slice(0, outputLimit - suffix.length)
-      .replace(/[\ud800-\udbff]$/, '') + suffix
+    text.slice(0, head).replace(/[\ud800-\udbff]$/, '') +
+    mark +
+    text.slice(-tail).replace(/^[\udc00-\udfff]/, '')
   )
 }
 
@@ -348,4 +366,4 @@ function terminal({ ask, emit, execute = run, timeout = 600000 }) {
     },
   }
 }
-module.exports = { terminal, tool, run, shellName, windows }
+module.exports = { terminal, tool, run, shellName, windows, headAndTail }

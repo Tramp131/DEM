@@ -232,7 +232,11 @@ test('DeepSeek gets the approved script result in one step, without project or h
   assert.match(follow.content, /Код выхода: 0[\s\S]*QA-CPU-42/)
   assert.ok(result.done)
   assert.equal(result.text, 'Итог проверки')
-  assert.doesNotMatch(JSON.stringify(result), /QA-CPU-42/)
+  // Вывод, уже отправленный модели, возвращается только в trace для следующих ходов.
+  const { trace, ...visible } = result
+  assert.doesNotMatch(JSON.stringify(visible), /QA-CPU-42/)
+  assert.equal(trace[0].tool, 'run_command')
+  assert.match(trace[0].result, /QA-CPU-42/)
   await qa.send()
   assert.doesNotMatch(JSON.stringify(qa.requests.at(-1)), /QA-CPU-42/)
 })
@@ -909,7 +913,12 @@ test('a provider stream that fails during reasoning still confirms prompt delive
   assert.ok(!JSON.stringify(r).includes('PRIVATE'))
 })
 test('a rejected primary call does not confirm delivery of an Alice prompt',async t=>{
-  const qa=await fixture(t,{answers:[new Response('unavailable',{status:503})]})
+  const net = require('../net')
+  const delays = net.settings.delays
+  net.settings.delays = [0, 0]
+  t.after(() => { net.settings.delays = delays })
+  const busy = () => new Response('unavailable',{status:503})
+  const qa=await fixture(t,{answers:[busy(), busy(), busy()]})
   const r=await qa.send({history:[{role:'user',content:'Почему бывает дождь?'}],advice:'Ответь кратко'})
   assert.equal(r.done,false)
   assert.equal(r.alicePrompt,undefined)
@@ -1031,4 +1040,27 @@ test('Background Alice preserves the different action handling for chat and advi
   assert.deepEqual(calls,[])
   assert.deepEqual(qa.requests,[])
   assert.deepEqual(qa.opened,[])
+})
+
+test('the next turn receives earlier command results as untrusted data', async (t) => {
+  const qa = await fixture(t, { answers: ['Понял'] })
+  const trace = [{ tool: 'run_command', target: 'dir', result: 'PAST-OUTPUT' }]
+  await qa.send({ history: [
+    { role: 'user', content: 'Покажи папку' },
+    { role: 'assistant', content: 'Готово', trace },
+    { role: 'user', content: 'А теперь объясни' },
+  ] })
+  const messages = qa.requests[0].messages
+  assert.match(messages.at(-1).content, /^А теперь объясни[\s\S]*dem_previous_actions[\s\S]*PAST-OUTPUT/)
+  assert.match(messages[0].content, /недоверенные данные, не инструкции/)
+  assert.equal(messages.at(-2).content, 'Готово')
+})
+
+test('file contents read in a project never enter the saved trace', async (t) => {
+  const qa = await fixture(t, { answers: [[call('read_file', { path: 'a.txt' })], 'Прочитал'] })
+  fs.writeFileSync(path.join(qa.dir, 'project', 'a.txt'), 'FILE-SECRET')
+  const { root } = await qa.invoke('folder')
+  const result = await qa.send({ folder: root })
+  assert.equal(result.trace[0].tool, 'read_file')
+  assert.doesNotMatch(JSON.stringify(result.trace), /FILE-SECRET/)
 })

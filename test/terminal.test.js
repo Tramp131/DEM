@@ -63,7 +63,8 @@ test('output to the model is bounded, masks common credentials, and excludes pri
     execute: async () => ({ output, code: 0 }),
   })
   const result = await term.request(opts)
-  assert.doesNotMatch(result.share, /sample-123|example-456|example-789|END/)
+  assert.doesNotMatch(result.share, /sample-123|example-456|example-789/)
+  assert.match(result.share, /END$/)
   assert.match(result.share, /сокращён/)
   assert.ok(result.share.length <= 16000)
   output = '-----BEGIN PRIVATE KEY-----\nQA-TEST\n-----END PRIVATE KEY-----'

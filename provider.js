@@ -1,5 +1,7 @@
 'use strict'
 // Ollama, Claude Messages and OpenAI-compatible Chat Completions.
+const { retryFetch, watched } = require('./net')
+const { deepseekOptions } = require('./deepseek')
 const anthropicBlocks = Symbol('Anthropic message content')
 const responseLimit = 2000000
 const aliceUrl = 'https://ai.api.cloud.yandex.net/v1'
@@ -52,7 +54,7 @@ function normalize(type, value) {
   }
   return base
 }
-async function request(p, path, body, signal) {
+async function request(p, path, body, signal, emit) {
   const alice = p.preset === 'alice'
   if (alice) {
     validateAliceProfile(p)
@@ -70,13 +72,16 @@ async function request(p, path, body, signal) {
   if (body) headers['Content-Type'] = 'application/json'
   let r
   try {
-    r = await fetch(url, {
+    const options = {
       headers,
       method: body ? 'POST' : 'GET',
       body: body && JSON.stringify(body),
       signal,
       redirect: 'error',
-    })
+    }
+    r = body
+      ? await retryFetch(url, options, () => emit?.({ status: 'Сервер занят или недоступен, повторяю…', retry: true }))
+      : await fetch(url, options)
   } catch {
     if (signal?.aborted)
       throw Error('Превышено время ожидания или запрос остановлен')
@@ -253,7 +258,11 @@ function anthropicBody(model, messages, tools) {
 
 async function anthropicChat(p, messages, tools, signal, emit) {
   const body = anthropicBody(p.model, messages, tools)
-  const r = await request(p, '/messages', body, signal)
+  // Кэш префикса: в цикле действий повторно отправляется та же история.
+  // Только у самого Anthropic: совместимые прокси могут отклонить поле.
+  if (new URL(normalize(p.type, p.url)).hostname === 'api.anthropic.com')
+    body.cache_control = { type: 'ephemeral' }
+  const r = await request(p, '/messages', body, signal, emit)
   const reply = { role: 'assistant', content: '' }
   const blocks = new Map()
   const calls = []
@@ -261,7 +270,7 @@ async function anthropicChat(p, messages, tools, signal, emit) {
   let done = false
   let thinking = false
   let size = 0
-  for await (const event of sseEvents(r.body)) {
+  for await (const event of sseEvents(watched(r.body, signal))) {
     if (event.type === 'error') {
       if (event.error?.type === 'overloaded_error')
         throw Error('Сервер Claude перегружен')
@@ -357,31 +366,19 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false, ou
   const native = p.type === 'ollama'
   const body = { model: p.model, messages, stream: true }
   if (native && outputSchema) body.format = outputSchema
+  if (native && p.contextLength) body.options = { num_ctx: p.contextLength }
   if (tools?.length) body.tools = tools
   if (
     p.type === 'openai' &&
     new URL(normalize(p.type, p.url)).hostname === 'api.deepseek.com'
-  ) {
-    // DeepSeek disallows a named tool selection in thinking mode. Force
-    // only the initial proposal, never the reply that interprets the output.
-    if (
-      requireCommand &&
-      tools?.some((t) => t.function.name === 'run_command')
-    ) {
-      body.tool_choice = { type: 'function', function: { name: 'run_command' } }
-      body.thinking = { type: 'disabled' }
-    } else if (
-      (tools?.length || messages.some((m) => m.role === 'tool')) &&
-      messages.some((m) => m.role === 'assistant' && !m.reasoning_content)
-    ) {
-      body.thinking = { type: 'disabled' }
-    }
-  }
+  )
+    deepseekOptions(body, messages, tools, requireCommand)
   const r = await request(
     p,
     native ? '/api/chat' : '/chat/completions',
     body,
     signal,
+    emit,
   )
   const reply = { role: 'assistant', content: '' },
     calls = [],
@@ -391,7 +388,9 @@ async function chat(p, messages, tools, signal, emit, requireCommand = false, ou
     thinking = '',
     metadataSize = 0,
     refused = false
-  const stream = p.preset === 'alice' ? aliceStream(r.body, signal) : r.body
+  const stream = p.preset === 'alice'
+    ? aliceStream(watched(r.body, signal), signal)
+    : watched(r.body, signal)
   for await (let raw of lines(stream)) {
     raw = raw.trim()
     if (!raw || (!native && !raw.startsWith('data:'))) continue
